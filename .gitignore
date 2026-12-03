@@ -13,7 +13,6 @@ release/
 sources/
 history/
 research/
-eval/
 captures/
 capture-artifacts/
 RESUME.md
@@ -31,6 +30,21 @@ eval/*
 !eval/fixes-2026-12-02/
 eval/fixes-2026-12-02/*
 !eval/fixes-2026-12-02/validate_*.py
+
+# Public experiment and build-eval tooling; private inputs and predictions stay out.
+!eval/build-eval-v3/
+eval/build-eval-v3/*
+!eval/build-eval-v3/grading.md
+!eval/build-eval-v3/runner.py
+!eval/build-eval-v3/build_report.sh
+!eval/build-eval-v3/select_arm.py
+!eval/experiment-2026-12-02/
+eval/experiment-2026-12-02/*
+!eval/experiment-2026-12-02/README.md
+!eval/experiment-2026-12-02/REPORT.md
+!eval/experiment-2026-12-02/run_arms.py
+!eval/experiment-2026-12-02/score_arms.py
+!eval/experiment-2026-12-02/fast_retrieval.py
 
 # Private training data, generated drafts, and derived review artifacts
 training/data/
