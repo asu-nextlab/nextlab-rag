@@ -601,12 +601,16 @@ def verify_export(repo_root: Path, export_dir: Path, review_dir: Path | None = N
         raise ValueError("provenance does not cover export doc_ids exactly")
 
     source_rows_checked = 0
+    overlay_records = 0
     raw_files: dict[str, dict[str, Any]] = {}
     no_retained_bytes = 0
     for doc_id, mapping in provenance_by_id.items():
         if mapping.get("canonical_url") != doc_by_id[doc_id].get("canonical_url"):
             raise ValueError(f"provenance URL mismatch for {doc_id}")
         for source in mapping.get("source_records", []):
+            if source.get("role") == "metadata_overlay":
+                overlay_records += 1
+                continue
             original = _source_lookup(repo_root, source)
             source_rows_checked += 1
             raw_path = original.get("raw_path")
@@ -632,9 +636,18 @@ def verify_export(repo_root: Path, export_dir: Path, review_dir: Path | None = N
             raw_files[identity]["original_paths"].update(_old_path_candidates(repo_root, source["source_file"], str(raw_path)))
     raw_hashes_verified = 0
     raw_without_hash = 0
+    raw_stored_hash_verified = 0
     hash_cache: dict[str, str] = {}
     unverified_raw_paths = []
     raw_resolution_rows = []
+    content_store: dict[str, str] = {}
+    index_path = repo_root / "sources" / "index.jsonl"
+    if index_path.is_file():
+        for row in read_jsonl(index_path):
+            stored = row.get("stored_file")
+            sha256 = row.get("sha256")
+            if isinstance(stored, str) and isinstance(sha256, str):
+                content_store[stored] = sha256.lower()
     for identity, record in raw_files.items():
         filename = record["filename"]
         expected = record["expected"]
@@ -649,14 +662,25 @@ def verify_export(repo_root: Path, export_dir: Path, review_dir: Path | None = N
             hash_cache[filename] = actual
         if expected is None:
             raw_without_hash += 1
+            stored_hash = content_store.get(resolved_relative)
+            stored_verified = stored_hash is not None and stored_hash == actual
+            if stored_verified:
+                raw_stored_hash_verified += 1
             unresolved_hash = {
                 "path": resolved_relative,
                 "identity": identity,
                 "original_paths": sorted(record["original_paths"]),
                 "reason": sorted(bases),
+                "stored_hash_verified": stored_verified,
             }
             unverified_raw_paths.append(unresolved_hash)
-            raw_resolution_rows.append({**unresolved_hash, "sha256": actual, "hash_status": "no_reliable_source_hash"})
+            raw_resolution_rows.append(
+                {
+                    **unresolved_hash,
+                    "sha256": actual,
+                    "hash_status": "stored_bytes_verified" if stored_verified else "no_reliable_source_hash",
+                }
+            )
         elif expected != actual:
             raise ValueError(f"raw SHA-256 mismatch: {filename}")
         else:
@@ -742,10 +766,13 @@ def verify_export(repo_root: Path, export_dir: Path, review_dir: Path | None = N
         "orphan_chunks": 0,
         "provenance_records": len(provenance),
         "source_jsonl_rows_checked": source_rows_checked,
+        "metadata_overlay_records": overlay_records,
         "raw_file_paths_resolved": len(raw_files),
         "unique_raw_byte_objects": len({row["filename"] for row in raw_files.values()}),
         "raw_file_hashes_verified": raw_hashes_verified,
+        "raw_file_stored_hash_verified": raw_stored_hash_verified,
         "raw_file_paths_without_sha256_field": raw_without_hash,
+        "raw_file_paths_without_original_hash": raw_without_hash,
         "raw_file_paths_without_reliable_hash": unverified_raw_paths,
         "raw_file_resolutions": raw_resolution_rows,
         "source_records_without_retained_raw_bytes": no_retained_bytes,
@@ -811,7 +838,7 @@ def _scan_terms(repo_root: Path) -> dict[str, Any]:
 
 
 def _markdown_report(report: dict[str, Any]) -> str:
-    duplicates = report["deduplication"]["dropped_metadata_sources"]
+    duplicates = report["deduplication"].get("dropped_metadata_sources", [])
     lines = [
         "# Reviewed Next Lab corpus export",
         "",
@@ -821,12 +848,12 @@ def _markdown_report(report: dict[str, Any]) -> str:
         "",
         f"- Input: {report['input']['documents']} documents / {report['input']['chunks']} chunks across {report['input']['unique_canonical_urls']} canonical URLs.",
         f"- Export: {report['output']['documents']} documents / {report['output']['chunks']} chunks / {report['output']['unique_canonical_urls']} unique canonical URLs.",
-        f"- Deduplication: {report['deduplication']['dropped_metadata_documents']} metadata-only documents and their {report['deduplication']['dropped_chunks']} chunks removed; transcript records retained with metadata and both provenance records.",
+        f"- Deduplication: {report['deduplication']['dropped_metadata_documents']} metadata-only documents and their {report['deduplication']['dropped_chunks']} chunks removed; transcript records retained with metadata overlays, which are not independent raw captures.",
         f"- Review overlay: {report['review']['ledger_entries']} high-confidence corrections; {report['review']['uncertainties']} unresolved items retained verbatim.",
         "",
         "## Verification",
         "",
-        f"- {report['verification']['source_jsonl_rows_checked']} source JSONL rows and {report['verification']['provenance_records']} provenance maps checked.",
+        f"- {report['verification']['source_jsonl_rows_checked']} primary source JSONL rows and {report['verification']['provenance_records']} provenance maps checked; {report['verification'].get('metadata_overlay_records', 0)} metadata overlays do not claim independent raw bytes.",
         f"- {report['verification']['raw_file_paths_resolved']} original raw-path identities resolved to {report['verification']['unique_raw_byte_objects']} unique byte objects; {report['verification']['raw_file_hashes_verified']} path identities passed SHA-256 checks.",
         f"- Timestamp-scoped overlay matched {report['verification']['correction_overlay']['checked_documents']} source documents and {report['verification']['correction_overlay']['checked_chunks']} chunks; no text outside ledger spans was changed.",
         f"- {report['verification']['orphan_chunks']} orphan chunks; export IDs and canonical URLs are unique; every document and chunk retains a rights/license status.",
@@ -921,7 +948,13 @@ def build_export(
         provenance_rows.append({
             "doc_id": doc["doc_id"],
             "canonical_url": url,
-            "source_records": [_source_record(row, repo_root) for row in [source, *merged]],
+            "source_records": [
+                {
+                    **_source_record(row, repo_root),
+                    **({} if row is source else {"role": "metadata_overlay"}),
+                }
+                for row in [source, *merged]
+            ],
             "review_correction_ids": applied_ids,
         })
     selected_ids = {row.get("doc_id") for row in primary_by_url.values()}

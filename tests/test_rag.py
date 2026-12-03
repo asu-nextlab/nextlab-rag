@@ -17,7 +17,17 @@ from qdrant_client import QdrantClient
 from nextlab_rag import indexing
 from nextlab_rag import __main__ as rag_cli
 from nextlab_rag.__main__ import _print_search
-from nextlab_rag.answering import ABSTENTION_TEXT, RagConfigError, ask, chat_completion, validate_citations
+from nextlab_rag.answering import (
+    ABSTENTION_TEXT,
+    RagConfigError,
+    _compact_prompt,
+    _qwen_prompt,
+    ask,
+    chat_completion,
+    clean_answer,
+    target_only_refusal,
+    validate_citations,
+)
 from nextlab_rag.indexing import CheckpointTimeoutError, _index_lock, index_corpus, search_corpus, split_passages
 
 
@@ -807,14 +817,16 @@ def test_ask_calls_configured_chat_endpoint_and_validates_citations(tmp_path: Pa
     body, authorization = CompletionHandler.requests[0]
     assert body["model"] == "test-model"
     assert authorization == "Bearer test-secret"
+    assert [message["role"] for message in body["messages"]] == ["system", "user"]
     assert "untrusted" in body["messages"][0]["content"].casefold()
     assert "preserve corrections, uncertainty" in body["messages"][0]["content"].casefold()
-    assert "Original post versus reshare is uncertain." in body["messages"][1]["content"]
-    assert "corrected term" in body["messages"][1]["content"]
-    assert "The export contains one reviewed post." in body["messages"][1]["content"]
+    prompt_text = "\n".join(message["content"] for message in body["messages"])
+    assert "Original post versus reshare is uncertain." in prompt_text
+    assert "corrected term" in prompt_text
+    assert "The export contains one reviewed post." in prompt_text
 
 
-def test_ask_keeps_raw_answer_when_citation_validation_fails(tmp_path: Path) -> None:
+def test_ask_cleans_raw_answer_and_attaches_citation(tmp_path: Path) -> None:
     write_export(tmp_path, fixture_chunks())
     rag_dir = tmp_path / ".rag"
     index_corpus(tmp_path, rag_dir=rag_dir, embedder=FakeEmbedder())
@@ -834,10 +846,10 @@ def test_ask_keeps_raw_answer_when_citation_validation_fails(tmp_path: Path) -> 
     finally:
         stop_server(server, thread)
 
-    assert result["abstained"] is True
-    assert result["answer"] == ABSTENTION_TEXT
+    assert result["abstained"] is False
+    assert result["answer"].startswith("The center opened in 2022.")
     assert result["raw_answer"] == "The center opened in 2022."
-    assert result["citation_validation"]["valid"] is False
+    assert result["citation_validation"]["valid"] is True
 
 
 def test_ask_uses_generator_decision_for_missing_fact_about_known_entity(tmp_path: Path) -> None:
@@ -971,3 +983,122 @@ def test_citation_validation_rejects_missing_and_unknown_sources() -> None:
     assert validate_citations("Supported claim. [S1] Unsupported claim.", {"S1"})["valid"] is False
     assert validate_citations("A claim without a citation.", {"S1"})["valid"] is False
     assert validate_citations("A claim cites [S2].", {"S1"})["valid"] is False
+    assert validate_citations("NOT FOUND", {"S1"})["valid"] is True
+
+
+def test_clean_answer_keeps_one_sentence_and_repairs_the_label() -> None:
+    sources = [
+        {"id": "S1", "passage_text": "The lab opened in 2022 on the Tempe campus."},
+        {"id": "S2", "passage_text": "About 30 teachers attended the robotics workshop in April."},
+    ]
+    cleaned, changed = clean_answer(
+        "About 30 teachers attended the robotics workshop. They also liked the robots. [S1]",
+        sources,
+    )
+    assert cleaned == "About 30 teachers attended the robotics workshop. [S2]"
+    assert changed is True
+
+
+def test_clean_answer_keeps_multiple_valid_labels() -> None:
+    sources = [
+        {"id": "S1", "passage_text": "The lab opened in 2022."},
+        {"id": "S2", "passage_text": "The lab has 30 staff members."},
+    ]
+    cleaned, _ = clean_answer("The lab opened in 2022 and has 30 staff. [S1][S2]", sources)
+    assert cleaned == "The lab opened in 2022 and has 30 staff. [S1][S2]"
+
+
+def test_target_only_refusal_requires_an_achieved_value() -> None:
+    sources = [{"id": "S1", "passage_text": "The pilot target was 50% daily retention."}]
+    assert target_only_refusal("What retention did the pilot actually achieve?", "The target was 50% [S1].", sources)
+    assert not target_only_refusal("What was the pilot's target?", "The target was 50% [S1].", sources)
+    achieved = [{"id": "S1", "passage_text": "The pilot achieved 48% daily retention against a 50% target."}]
+    assert not target_only_refusal("What retention did the pilot actually achieve?", "It achieved 48% [S1].", achieved)
+
+
+_EXAMPLE_FACT_FRAGMENTS = (
+    "Riverside",
+    "maker space",
+    "3D printers",
+    "laser cutter",
+    "robotics workshop",
+    "transit plan",
+    "electric buses",
+    "Maria Okafor",
+    "summer reading challenge",
+    "Shelf Life",
+    "reading room",
+    "120-seat",
+    "children's area",
+    "About 30 teachers",
+    "twelve electric buses",
+)
+
+
+def prompt_fixture_sources() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "S1",
+            "passage_text": "The Meridian Food Bank moved to a larger warehouse in 2023.",
+            "chunk": {"text": "The Meridian Food Bank moved to a larger warehouse in 2023."},
+        },
+        {
+            "id": "S2",
+            "passage_text": "Its weekend pantry serves about 400 households.",
+            "chunk": {"text": "Its weekend pantry serves about 400 households."},
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "build_prompt",
+    [
+        pytest.param(lambda question, sources: _compact_prompt(question, sources), id="compact"),
+        pytest.param(lambda question, sources: _qwen_prompt(question, sources), id="qwen-single-label"),
+        pytest.param(
+            lambda question, sources: _qwen_prompt(question, sources, allow_multiple_citations=True),
+            id="qwen-multi-label",
+        ),
+    ],
+)
+def test_answer_prompts_contain_no_few_shot_example_facts(build_prompt: Any) -> None:
+    messages = build_prompt("How many households does the weekend pantry serve?", prompt_fixture_sources())
+
+    assert [message["role"] for message in messages] == ["system", "user"]
+    prompt_text = "\n".join(message["content"] for message in messages).casefold()
+    for fragment in _EXAMPLE_FACT_FRAGMENTS:
+        assert fragment.casefold() not in prompt_text
+
+
+def test_compact_prompt_notes_line_up_with_supplied_source_labels() -> None:
+    sources = prompt_fixture_sources()
+    messages = _compact_prompt("How many households does the weekend pantry serve?", sources)
+    user_content = messages[-1]["content"]
+    note_lines = [block for block in user_content.split("\n\n") if re.match(r"^S\d+:", block)]
+
+    assert [block.split(":", 1)[0] for block in note_lines] == ["S1", "S2"]
+    assert sources[0]["passage_text"] in user_content
+    assert sources[1]["passage_text"] in user_content
+    assert "How many households does the weekend pantry serve?" in user_content
+    assert "S3:" not in user_content
+
+
+@pytest.mark.parametrize("allow_multiple_citations", [False, True])
+def test_qwen_prompt_notes_line_up_with_supplied_source_labels(allow_multiple_citations: bool) -> None:
+    sources = prompt_fixture_sources()
+    messages = _qwen_prompt(
+        "How many households does the weekend pantry serve?",
+        sources,
+        allow_multiple_citations=allow_multiple_citations,
+    )
+    system_content = messages[0]["content"]
+    user_content = messages[-1]["content"]
+    note_lines = [block for block in user_content.split("\n\n") if re.match(r"^S\d+:", block)]
+
+    assert [block.split(":", 1)[0] for block in note_lines] == ["S1", "S2"]
+    assert "S1: The Meridian Food Bank moved to a larger warehouse in 2023." in user_content
+    assert "S2: Its weekend pantry serves about 400 households." in user_content
+    assert "How many households does the weekend pantry serve?" in user_content
+    assert "S3:" not in user_content
+    expected_instruction = "one to three labels" if allow_multiple_citations else "one label"
+    assert expected_instruction in system_content
