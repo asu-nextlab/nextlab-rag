@@ -505,6 +505,7 @@ def ask(
     if not hits:
         return {
             "answer": ABSTENTION_TEXT,
+            "raw_answer": None,
             "abstained": True,
             "sources": sources,
             "citation_validation": {

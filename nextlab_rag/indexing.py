@@ -852,14 +852,21 @@ def search_corpus(
     candidate_limit: int = 200,
     rerank_limit: int = 50,
     max_per_doc: int = 0,
+    text_query: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Search by dense vectors and BM25, fuse with weighted RRF, then optionally rerank."""
+    """Search by dense vectors and BM25, fuse with weighted RRF, then optionally rerank.
+
+    ``text_query`` overrides the BM25 query only. The dense query stays
+    ``question``. This lets callers expand acronyms for keyword search without
+    changing the embedding.
+    """
     if not question.strip():
         raise ValueError("question must not be empty")
     if limit < 1 or limit > 50:
         raise ValueError("limit must be between 1 and 50")
     if candidate_limit < limit:
         raise ValueError("candidate_limit must be at least limit")
+    bm25_query = text_query.strip() if text_query and text_query.strip() else question
     root = Path(repo_root).resolve()
     storage = Path(rag_dir).resolve() if rag_dir else root / ".rag"
     with _index_lock(storage):
@@ -890,7 +897,7 @@ def search_corpus(
             ).points
             text = client.query_points(
                 collection_name=COLLECTION_NAME,
-                query=models.TextQuery(text=question),
+                query=models.TextQuery(text=bm25_query),
                 using=TEXT_FIELD,
                 limit=depth,
                 with_payload=True,
