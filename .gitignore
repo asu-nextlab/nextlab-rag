@@ -9,6 +9,7 @@ __pycache__/
 
 # Private corpus, capture history, local indexes, and local reports
 dataset/
+release/
 sources/
 history/
 research/
@@ -20,6 +21,38 @@ RESUME.md
 .publish/
 logs/
 *.log
+
+# Private evaluation inputs, drafts, reviews, and detailed results.
+# Keep the grader, runner, and validators reviewable; keep all data private.
+eval/*
+!eval/grade_answers.py
+!eval/answer_eval.py
+!eval/fixes-2026-12-02/
+eval/fixes-2026-12-02/*
+!eval/fixes-2026-12-02/validate_*.py
+
+# Private training data, generated drafts, and derived review artifacts
+training/data/
+training/question-gen/drafts/
+training/question-gen/drafts-pre-review-backup/
+training/question-gen/digest.md
+training/question-gen/review-drafts.md
+training/question-gen/review-round1.md
+
+# Private build-eval reports and traces
+.claude/hillclimb/
+
+# Local demo and its results page
+demo/
+training/question-gen/apply_review_round1.py
+
+# Training run artifacts (adapters and logs, large binaries)
+training/runs/
+
+# One-time scripts used to assemble the existing benchmark
+scripts/apply_eval_review.py
+scripts/apply_replacement_review.py
+scripts/assemble_eval.py
 
 # Credentials and private keys
 .env

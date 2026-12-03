@@ -6,8 +6,20 @@ dataset is required. Public access to source pages does not grant reuse rights.
 Check each record's rights and license fields. No blanket reuse license is
 provided.
 
-The current export has 274 documents and 4,407 chunks. Indexing splits those
-chunks into 5,452 passages of at most 384 tokenizer tokens.
+The current export has 304 documents and 4,564 chunks. The current local index
+splits those chunks into 5,740 passages of at most 384 tokenizer tokens.
+
+Version 2.0 added a self-contained local release bundle at
+`release/nextlab-corpus-v2/` with JSONL tables, a BEIR-style benchmark, and a
+dataset card. Version 2.3 (`release/nextlab-corpus-v2.3/`) updates the corpus
+to 304 documents and 4,564 chunks. The v3 eval files are
+`eval/questions.v3.jsonl` (70 active dev questions plus 30 comparison-only test
+questions), `eval/fresh.v3.jsonl` (24 independent questions), and
+`eval/holdout.v4.jsonl` (30 clean candidate holdout questions, 27 answerable
+and 3 unanswerable, awaiting human review). Version 3.0 of `eval/manifest.json`
+records the corpus counts, split status, hashes, and absence rechecks. The
+bundles are private because source rights are unresolved. The v2 test split is
+not a clean holdout.
 
 ## Quickstart
 
@@ -25,9 +37,18 @@ hf download satyalyadav/nextlab-corpus --repo-type dataset --local-dir . \
 python -m nextlab_rag search 'What is ASUniverse?'
 ```
 
-The private bundle includes a compact, roughly 27 MB Qdrant index. Search uses
+The private bundle includes a compact, roughly 28 MB Qdrant index. Search uses
 it when its corpus, model, schema, and pinned library signatures match. The
 first query may download model files into ignored `.rag/cache`.
+
+Search runs a dense query and a BM25 query, fuses the ranked lists, and reranks
+the top 50 passages with `BAAI/bge-reranker-v2-m3-int8`. The first reranked
+search downloads about 0.6 GB of reranker files. Pass `--no-rerank` to skip the
+reranker on a low-memory machine. On the v2.0 dev split, the reranker raised
+hit@5 from 82.5% to 93.7%, kept hit@10 at 96.8%, raised MRR from 0.627 to
+0.767, and raised multi-hop both-chunk coverage from 41.2% to 58.8%. Those are
+historical v2.0 results; the v2.3 corpus and v3 questions have not been rescored
+with this configuration.
 
 ## Verify source provenance
 
@@ -63,9 +84,26 @@ systemctl --user stop nextlab-rag-memory-rebuild
 the endpoint requires bearer authentication. The CLI does not call a default
 hosted service.
 
+The default prompt is tuned for Qwen3.5-0.8B: five 1,200-character passages, no
+worked examples, question last, and one source label. The CLI cleans the answer to one
+short sentence plus one label, keeps the raw answer in JSON output, and refuses
+when a question asks for an achieved value but the passages give only a target.
+Use `--prompt-style compact` for the multi-label prompt and `--prompt-style json`
+for the structured prompt. Use `--no-clean` to keep raw model output.
+
 Run the tests with `python -m pytest -q`. The collector uses Python's standard
 library. PDF extraction tries `pdftotext` first and can use optional `pypdf`
 as a fallback.
 
+Run retrieval on the dev split with:
+
+```bash
+python scripts/eval_retrieval.py --repo-root . --split dev --top-k 10 \
+  --candidate-limit 50 --rerank
+```
+
 Transcript and OCR text may be sampled or incomplete. Preserve source-specific
 completeness notes and rights fields with derived results.
+
+See [evaluation status and next steps](docs/evaluation.md) for the benchmark,
+retrieval decisions, and planned model comparison.

@@ -114,7 +114,15 @@ def test_export_is_timestamp_scoped_deduplicated_and_audits_raw_bytes(tmp_path: 
     assert transcript["sections"][0]["text"].endswith("right.")
     assert transcript["sections"][1]["text"].endswith("wrong.")
     assert transcript["merged_metadata"][0]["caption_tracks"] == [{"language_code": "en"}]
-    assert len(next(row for row in read_jsonl(export / "provenance.jsonl") if row["doc_id"] == "transcript-doc")["source_records"]) == 2
+    source_records = next(
+        row for row in read_jsonl(export / "provenance.jsonl") if row["doc_id"] == "transcript-doc"
+    )["source_records"]
+    assert len(source_records) == 2
+    assert source_records[0].get("role") is None
+    assert source_records[1]["role"] == "metadata_overlay"
+    assert report["verification"]["metadata_overlay_records"] == 1
+    # The fixture transcript itself has no retained bytes; the overlay is not counted.
+    assert report["verification"]["source_records_without_retained_raw_bytes"] == 1
     assert report["verification"]["raw_file_hashes_verified"] == 1
     assert report["verification"]["correction_overlay"]["matches_source"] is True
     assert {chunk["chunk_id"]: chunk["text"] for chunk in output_chunks}["transcript-chunk-1"].endswith("right.")

@@ -801,6 +801,44 @@ def _validate_current_index(
     return generation_dir, manifest, corpus
 
 
+_RERANKERS: dict[tuple[str, str], Any] = {}
+
+
+def _weighted_rrf(
+    dense: list[Any],
+    text: list[Any],
+    *,
+    dense_weight: float = 1.0,
+    text_weight: float = 1.0,
+    rrf_k: int = 2,
+    depth: int = 200,
+) -> list[dict[str, Any]]:
+    scores: dict[str, float] = {}
+    payloads: dict[str, dict[str, Any]] = {}
+    for weight, points in ((dense_weight, dense), (text_weight, text)):
+        for rank, point in enumerate(points, 1):
+            payload = point.payload or {}
+            chunk_id = payload.get("chunk_id")
+            if not isinstance(chunk_id, str):
+                continue
+            scores[chunk_id] = scores.get(chunk_id, 0.0) + weight / (rrf_k + rank)
+            payloads.setdefault(chunk_id, payload)
+    ordered = sorted(scores, key=lambda chunk_id: scores[chunk_id], reverse=True)[:depth]
+    return [
+        {**payloads[chunk_id], "score": scores[chunk_id]}
+        for chunk_id in ordered
+    ]
+
+
+def _load_reranker(model_name: str, cache_dir: Path) -> Any:
+    key = (model_name, str(cache_dir))
+    if key not in _RERANKERS:
+        from fastembed.rerank.cross_encoder import TextCrossEncoder
+
+        _RERANKERS[key] = TextCrossEncoder(model_name, cache_dir=str(cache_dir), threads=4)
+    return _RERANKERS[key]
+
+
 def search_corpus(
     question: str,
     repo_root: Path | str,
@@ -809,12 +847,19 @@ def search_corpus(
     model_name: str = EMBEDDING_MODEL,
     embedder: Any | None = None,
     limit: int = 5,
+    rerank: bool = False,
+    rerank_model: str | None = None,
+    candidate_limit: int = 200,
+    rerank_limit: int = 50,
+    max_per_doc: int = 0,
 ) -> list[dict[str, Any]]:
-    """Search by dense vectors and BM25, then fuse ranks with RRF."""
+    """Search by dense vectors and BM25, fuse with weighted RRF, then optionally rerank."""
     if not question.strip():
         raise ValueError("question must not be empty")
     if limit < 1 or limit > 50:
         raise ValueError("limit must be between 1 and 50")
+    if candidate_limit < limit:
+        raise ValueError("candidate_limit must be at least limit")
     root = Path(repo_root).resolve()
     storage = Path(rag_dir).resolve() if rag_dir else root / ".rag"
     with _index_lock(storage):
@@ -835,31 +880,55 @@ def search_corpus(
                 raise IndexNotReadyError("the active collection is partial or contains stale points; run index")
             if count == 0:
                 return []
-            candidate_limit = min(max(20, limit * 4), count)
-            response = client.query_points(
+            depth = min(candidate_limit, count)
+            dense = client.query_points(
                 collection_name=COLLECTION_NAME,
-                prefetch=[
-                    models.Prefetch(
-                        query=[float(value) for value in query_vector],
-                        using=DENSE_VECTOR_NAME,
-                        limit=candidate_limit,
-                    ),
-                    models.Prefetch(
-                        query=models.TextQuery(text=question),
-                        using=TEXT_FIELD,
-                        limit=candidate_limit,
-                    ),
-                ],
-                query=models.FusionQuery(fusion=models.Fusion.RRF),
-                limit=limit,
+                query=[float(value) for value in query_vector],
+                using=DENSE_VECTOR_NAME,
+                limit=depth,
                 with_payload=True,
-            )
+            ).points
+            text = client.query_points(
+                collection_name=COLLECTION_NAME,
+                query=models.TextQuery(text=question),
+                using=TEXT_FIELD,
+                limit=depth,
+                with_payload=True,
+            ).points
         finally:
             client.close()
 
+        candidates = _weighted_rrf(dense, text, depth=depth)
+        if rerank:
+            reranker_name = rerank_model or "BAAI/bge-reranker-v2-m3-int8"
+            reranker = _load_reranker(reranker_name, storage / "cache")
+            pool = candidates[:rerank_limit]
+            scores = list(
+                reranker.rerank(
+                    question,
+                    [candidate.get(TEXT_FIELD, "") for candidate in pool],
+                    batch_size=16,
+                )
+            )
+            for candidate, score in zip(pool, scores):
+                candidate["rerank_score"] = float(score)
+            candidates = sorted(pool, key=lambda candidate: candidate["rerank_score"], reverse=True)
+
+        selected: list[dict[str, Any]] = []
+        per_doc: dict[str, int] = {}
+        for candidate in candidates:
+            if len(selected) >= limit:
+                break
+            doc_id = candidate.get("doc_id")
+            if not isinstance(doc_id, str):
+                continue
+            if max_per_doc and per_doc.get(doc_id, 0) >= max_per_doc:
+                continue
+            per_doc[doc_id] = per_doc.get(doc_id, 0) + 1
+            selected.append(candidate)
+
         hits: list[dict[str, Any]] = []
-        for point in response.points:
-            payload = point.payload or {}
+        for payload in selected:
             chunk_id = payload.get("chunk_id")
             doc_id = payload.get("doc_id")
             if not isinstance(chunk_id, str) or not isinstance(doc_id, str):
@@ -887,7 +956,8 @@ def search_corpus(
                     "passage_text": payload.get(TEXT_FIELD, ""),
                     "passage_start_char": payload.get("passage_start_char", 0),
                     "passage_end_char": payload.get("passage_end_char", 0),
-                    "score": point.score,
+                    "score": payload.get("score", 0.0),
+                    "rerank_score": payload.get("rerank_score"),
                     "chunk": chunk,
                     "document": document,
                     "provenance": provenance,

@@ -81,8 +81,13 @@ def build_parser() -> argparse.ArgumentParser:
     index_parser.add_argument("--batch-size", type=int, default=32)
     for command in (search_parser, ask_parser):
         command.add_argument("question", nargs="+", help="natural-language question")
-        command.add_argument("--top-k", type=int, default=5)
         command.add_argument("--json", action="store_true", help="write structured JSON")
+    search_parser.add_argument("--top-k", type=int, default=5)
+    ask_parser.add_argument("--top-k", type=int, default=10)
+    for command in (search_parser, ask_parser):
+        command.add_argument("--no-rerank", action="store_true", help="skip the cross-encoder reranker")
+    ask_parser.add_argument("--prompt-style", choices=("qwen", "compact", "json"), default="qwen")
+    ask_parser.add_argument("--no-clean", action="store_true", help="keep the model's raw answer")
     ask_parser.add_argument("--base-url", help="chat-completions API base URL, or NEXTLAB_RAG_BASE_URL")
     ask_parser.add_argument("--model", help="chat model ID, or NEXTLAB_RAG_MODEL")
     return parser
@@ -108,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
                 rag_dir=args.rag_dir,
                 model_name=args.embedding_model,
                 limit=args.top_k,
+                rerank=not args.no_rerank,
             )
             if args.json:
                 print(_json(hits))
@@ -120,8 +126,11 @@ def main(argv: list[str] | None = None) -> int:
             rag_dir=args.rag_dir,
             model_name=args.embedding_model,
             limit=args.top_k,
+            rerank=not args.no_rerank,
             chat_base_url=args.base_url,
             chat_model=args.model,
+            prompt_style=args.prompt_style,
+            clean=not args.no_clean,
         )
         if args.json:
             print(_json(result))
