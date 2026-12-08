@@ -6,18 +6,23 @@ dataset is required. Public access to source pages does not grant reuse rights.
 Check each record's rights and license fields. No blanket reuse license is
 provided.
 
-The current export has 304 documents and 4,564 chunks. The current local index
-splits those chunks into 5,740 passages of at most 384 tokenizer tokens.
+The current export has 690 documents and 7,547 chunks. The current local index
+splits those chunks into 11,416 passages of at most 384 tokenizer tokens.
 
 Version 2.0 added a self-contained local release bundle at
 `release/nextlab-corpus-v2/` with JSONL tables, a BEIR-style benchmark, and a
-dataset card. Version 2.3 (`release/nextlab-corpus-v2.3/`) updates the corpus
-to 304 documents and 4,564 chunks. The v3 eval files are
+dataset card. Version 2.3 (`release/nextlab-corpus-v2.3/`) updated the corpus
+to 304 documents and 4,564 chunks, and version 4 (`release/nextlab-corpus-v4/`,
+uploaded to `v4/` in `satyalyadav/nextlab-corpus`) expands it to 690 documents,
+7,547 chunks, and 11,416 indexed passages (adding 386 new primary sources, 5
+revised documents including publisher accessibility text for the three annual
+reports, and 9 provenance-only captures, with all 4,564 historical chunks
+unchanged). The v3 eval files are
 `eval/questions.v3.jsonl` (70 active dev questions plus 30 comparison-only test
 questions), `eval/fresh.v3.jsonl` (24 independent questions), and
 `eval/holdout.v4.jsonl` (30 clean candidate holdout questions, 27 answerable
 and 3 unanswerable, awaiting human review). Version 3.0 of `eval/manifest.json`
-records the corpus counts, split status, hashes, and absence rechecks. The
+records the v2.3 baseline counts, split status, hashes, and absence rechecks. The
 bundles are private because source rights are unresolved. The v2 test split is
 not a clean holdout.
 
@@ -32,12 +37,14 @@ python3 -m venv .venv
 python -m pip install -r requirements-rag.txt -r requirements-dev.txt
 hf auth login
 hf download satyalyadav/nextlab-corpus --repo-type dataset --local-dir . \
-  --include 'dataset/**' --include '.rag/current.json' \
-  --include '.rag/indexes/**' --max-workers 1
+  --include 'v4/**' --max-workers 1
+mv v4/dataset ./dataset
+mkdir -p .rag && mv v4/embeddings/current.json v4/embeddings/indexes .rag/
 python -m nextlab_rag search 'What is ASUniverse?'
 ```
 
-The private bundle includes a compact, roughly 28 MB Qdrant index. Search uses
+The private `v4/` bundle includes a roughly 58 MB Qdrant index (`11,416` passages)
+matching the redacted `v4/dataset/` corpus hashes. Search uses
 it when its corpus, model, schema, and pinned library signatures match. The
 first query may download model files into ignored `.rag/cache`.
 
