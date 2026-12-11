@@ -1,10 +1,9 @@
 # NextLab RAG tools
 
-Public code for the Next Lab collector and local RAG prototype. The reviewed
-corpus is private at `satyalyadav/nextlab-corpus`; access to that Hugging Face
-dataset is required. Public access to source pages does not grant reuse rights.
-Check each record's rights and license fields. No blanket reuse license is
-provided.
+Public code for the Next Lab collector, local RAG prototype, fine-tuning scripts, and local conversational assistant.
+
+- **Fine-tuned model (public on Hugging Face):** [`satyalyadav/nextlab-qwen3.5-0.8b`](https://huggingface.co/satyalyadav/nextlab-qwen3.5-0.8b) (BF16 weights and 775 MB 8-bit `Q8_0` GGUF for local `llama.cpp` inference; `51/70` [72.9%] on the fixed 70-question dev eval vs. `38/70` [54.3%] for base `Qwen3.5-0.8B` + RAG).
+- **Reviewed corpus dataset (private on Hugging Face):** [`satyalyadav/nextlab-corpus`](https://huggingface.co/datasets/satyalyadav/nextlab-corpus) (`v4/`, access required; kept private because public access to source pages does not grant blanket reuse rights). Check each record's rights and license fields.
 
 The current export has 690 documents and 7,547 chunks. The current local index
 splits those chunks into 11,416 passages of at most 384 tokenizer tokens.
@@ -56,6 +55,20 @@ hit@5 from 82.5% to 93.7%, kept hit@10 at 96.8%, raised MRR from 0.627 to
 0.767, and raised multi-hop both-chunk coverage from 41.2% to 58.8%. Those are
 historical v2.0 results; the v2.3 corpus and v3 questions have not been rescored
 with this configuration.
+
+## Local conversational assistant
+
+Run the fine-tuned [`satyalyadav/nextlab-qwen3.5-0.8b`](https://huggingface.co/satyalyadav/nextlab-qwen3.5-0.8b) model locally for general chat and grounded Next Lab Q&A with inline citations:
+
+```bash
+hf download satyalyadav/nextlab-qwen3.5-0.8b \
+  --local-dir ~/.local/share/nextlab-models/nextlab-qwen35-0.8b-w4-51 \
+  --include 'nextlab-qwen35-0.8b-w4-51-Q8_0.gguf'
+scripts/serve-local-gguf.sh
+python -m nextlab_rag chat --base-url http://127.0.0.1:8081/v1
+```
+
+See [docs/local-assistant.md](docs/local-assistant.md) for GGUF server setup, direct Hugging Face weight loading, slash commands, and memory notes.
 
 ## Verify source provenance
 
