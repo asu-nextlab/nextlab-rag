@@ -10,7 +10,6 @@ ALIAS=${NEXTLAB_RAG_MODEL:-nextlab-qwen35-0.8b-w4-51}
 REASONING=${NEXTLAB_REASONING:-off}
 
 LAB_RUNTIME="$HOME/3050ti-lab/runtime"
-LAB_BIN="$LAB_RUNTIME/llama-prism-b12232-f702476/llama-server"
 
 if [[ -n "${NEXTLAB_GGUF_PATH:-}" ]]; then
     GGUF=$NEXTLAB_GGUF_PATH
@@ -30,7 +29,7 @@ Options:
   --help    Show this message and exit.
 
 Environment:
-  LLAMA_SERVER_BIN    llama-server binary to use (default: the PrismML build in
+  LLAMA_SERVER_BIN    llama-server binary to use (default: the newest PrismML build in
                       ~/3050ti-lab/runtime, then llama-server on PATH)
   NEXTLAB_GGUF_PATH   GGUF file to serve (default: the exported 51/70 Q8_0 file)
   HOST                Listen address (default: 127.0.0.1)
@@ -61,13 +60,19 @@ for arg in "$@"; do
     esac
 done
 
-if [[ -n "${LLAMA_SERVER_BIN:-}" ]]; then
-    BIN=$LLAMA_SERVER_BIN
-elif [[ -x "$LAB_BIN" ]]; then
-    BIN=$LAB_BIN
-elif command -v llama-server >/dev/null 2>&1; then
-    BIN=$(command -v llama-server)
-else
+BIN=${LLAMA_SERVER_BIN:-}
+if [[ -z "$BIN" ]]; then
+    IFS= read -r -d '' BIN < <(
+        shopt -s nullglob
+        for candidate in "$LAB_RUNTIME"/llama-prism-*/llama-server; do
+            if [[ -f "$candidate" && -x "$candidate" ]]; then
+                printf '%s\0' "$candidate"
+            fi
+        done | LC_ALL=C sort -zVr
+    ) || BIN=$(command -v llama-server || true)
+fi
+
+if [[ -z "$BIN" ]]; then
     printf 'llama-server not found. Set LLAMA_SERVER_BIN or install llama-server on PATH.\n' >&2
     exit 1
 fi
@@ -98,12 +103,14 @@ cmd=(
     --reasoning "$REASONING"
     --no-mmproj
     --fit off
-    --batch-size 1024
+    --batch-size 2048
     --ubatch-size 512
+    --cache-prompt
 )
 
-if [[ "$BIN" == "$LAB_BIN" ]]; then
-    lib_path="/usr/lib/wsl/lib:$LAB_RUNTIME/cuda-libs:$LAB_RUNTIME/llama-prism-b12232-f702476:${LD_LIBRARY_PATH:-}"
+if [[ "$BIN" == "$LAB_RUNTIME/"* ]]; then
+    bin_dir=$(dirname "$BIN")
+    lib_path="/usr/lib/wsl/lib:$LAB_RUNTIME/cuda-libs:$bin_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     run=(env "LD_LIBRARY_PATH=$lib_path" "${cmd[@]}")
 else
     run=("${cmd[@]}")

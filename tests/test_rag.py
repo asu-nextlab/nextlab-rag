@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import json
 import hashlib
+import json
+import os
 import re
 import socket
 import threading
@@ -11,8 +12,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pytest
-from qdrant_client import QdrantClient
+from qdrant_client import QdrantClient, models
 
 from nextlab_rag import indexing
 from nextlab_rag import __main__ as rag_cli
@@ -205,6 +207,264 @@ def test_index_reopens_persisted_hybrid_collection_and_keeps_source_metadata(
     assert hits[0]["provenance"]["source_records"][0]["raw_retained"] is False
     assert hits[0]["review_corrections"][0]["correction_id"] == "C001"
     assert hits[0]["review_uncertainties"][0]["uncertainty_id"] == "U001"
+
+
+def test_repeated_search_reuses_the_fast_index_and_parsed_corpus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_export(tmp_path, fixture_chunks())
+    embedder = FakeEmbedder()
+    index_corpus(tmp_path, embedder=embedder)
+    generation_dir, _ = indexing._current(tmp_path / ".rag")
+    (generation_dir / "fast_index_v1.json").unlink()
+    client_opens = 0
+    corpus_loads = 0
+    original_load = indexing._load_corpus
+
+    def count_client(*args: Any, **kwargs: Any) -> QdrantClient:
+        nonlocal client_opens
+        client_opens += 1
+        return QdrantClient(*args, **kwargs)
+
+    def count_corpus_load(path: Path):
+        nonlocal corpus_loads
+        corpus_loads += 1
+        return original_load(path)
+
+    monkeypatch.setattr(indexing, "QdrantClient", count_client)
+    monkeypatch.setattr(indexing, "_load_corpus", count_corpus_load)
+    first = search_corpus("Indigo River", tmp_path, embedder=embedder)
+    assert (client_opens, corpus_loads) == (1, 1)
+    assert (generation_dir / "fast_index_v1.json").is_file()
+    (generation_dir / "fast_index_v1.npz").unlink()
+
+    second = search_corpus("Indigo River", tmp_path, embedder=embedder)
+    assert second == first
+    assert (client_opens, corpus_loads) == (1, 1)
+
+
+def test_index_writes_sidecars_that_cold_search_can_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_export(tmp_path, fixture_chunks())
+    embedder = FakeEmbedder()
+    manifest = index_corpus(tmp_path, embedder=embedder)
+    generation_dir, _ = indexing._current(tmp_path / ".rag")
+    assert (generation_dir / "fast_index_v1.npz").is_file()
+    metadata = json.loads((generation_dir / "fast_index_v1.json").read_text())
+    assert metadata["version"] == 2
+    assert metadata["signature"] == manifest["signature"]
+    assert metadata["passage_count"] == manifest["passage_count"]
+    assert metadata["qdrant_stat"] == list(indexing._qdrant_stat(generation_dir))
+
+    def reject_reopen(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("cold search reopened Qdrant despite the sidecar")
+
+    first = search_corpus("telescope", tmp_path, embedder=embedder)
+    indexing._FAST_INDEX_CACHE.clear()
+    monkeypatch.setattr(indexing, "QdrantClient", reject_reopen)
+    assert search_corpus("telescope", tmp_path, embedder=embedder) == first
+
+
+@pytest.mark.parametrize("ranking", ["dense", "bm25"])
+def test_fast_index_preserves_close_qdrant_rankings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ranking: str
+) -> None:
+    collection = indexing.COLLECTION_NAME
+    dense_field = indexing.DENSE_VECTOR_NAME
+    text_field = indexing.TEXT_FIELD
+    qdrant_dir = tmp_path / "qdrant"
+    vectors = [[1.0, 0.0], [1.0, 0.0001]]
+    client = QdrantClient(path=str(qdrant_dir))
+    try:
+        client.create_collection(
+            collection, vectors_config={dense_field: models.VectorParams(size=2, distance=models.Distance.COSINE)}
+        )
+        indexing._ensure_text_index(client)
+        points = [
+            models.PointStruct(id=row, vector={dense_field: vector}, payload={text_field: text})
+            for row, (vector, text) in enumerate(zip(vectors, ["a", "a a a x x"], strict=True))
+        ]
+        # Qdrant reloads the newest persisted row first.
+        client.upsert(collection, points=points[::-1])
+    finally:
+        client.close()
+
+    client = QdrantClient(path=str(qdrant_dir))
+    try:
+        query, field = (vectors[0], dense_field) if ranking == "dense" else (models.TextQuery(text="a"), text_field)
+        expected = [point.id for point in client.query_points(collection, query=query, using=field, limit=2).points]
+    finally:
+        client.close()
+    assert expected == [0, 1]
+
+    manifest = {"passage_count": 2, "dense_dimension": 2, "signature": "test"}
+    metadata_path = tmp_path / "fast_index_v1.json"
+    metadata_path.write_text(json.dumps({
+        "version": 1,
+        "signature": manifest["signature"],
+        "passage_count": 2,
+        "qdrant_stat": list(indexing._qdrant_stat(tmp_path)),
+        "payloads": [point.payload for point in points],
+    }))
+    np.savez(tmp_path / "fast_index_v1.npz", vectors=np.array([[1.0, 0.0], [1.0, 0.0]], dtype=np.float32))
+    index = indexing._load_fast_index(tmp_path, manifest)
+    assert json.loads(metadata_path.read_text())["version"] == 2
+    if ranking == "bm25":
+        assert index._text_top("a", 2).tolist() == expected
+        return
+
+    assert index._dense_top(vectors[0], 2).tolist() == expected
+    # Equal dense scores follow Qdrant's descending-index tie order.
+    assert index._dense_top([0.0, 0.0], 2).tolist() == [1, 0]
+    assert index._dense_top([0.0, 0.0], 1).tolist() == [1]
+    with np.load(tmp_path / "fast_index_v1.npz", allow_pickle=False) as arrays:
+        np.testing.assert_array_equal(arrays["vectors"], np.array(vectors, dtype=np.float32))
+        assert arrays["vectors"].dtype == arrays["residual"].dtype == np.float32
+
+    def reject_reopen(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("cold search reopened Qdrant despite the sidecar")
+
+    indexing._FAST_INDEX_CACHE.clear()
+    monkeypatch.setattr(indexing, "QdrantClient", reject_reopen)
+    reloaded = indexing._load_fast_index(tmp_path, manifest)
+    np.testing.assert_array_equal(reloaded.vectors, index.vectors)
+    assert reloaded._dense_top(vectors[0], 2).tolist() == expected
+
+
+def test_cold_search_rebuilds_missing_sidecar_on_read_only_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_export(tmp_path, fixture_chunks())
+    embedder = FakeEmbedder()
+    index_corpus(tmp_path, embedder=embedder)
+    generation_dir, _ = indexing._current(tmp_path / ".rag")
+    metadata_path = generation_dir / "fast_index_v1.json"
+    vector_path = generation_dir / "fast_index_v1.npz"
+    metadata_path.unlink()
+    vector_path.unlink()
+    indexing._FAST_INDEX_CACHE.clear()
+    indexing._VALIDATED_INDEX_CACHE.clear()
+    qdrant_dir = generation_dir / "qdrant"
+    opened_paths: list[Path] = []
+
+    def track_client(*, path: str) -> QdrantClient:
+        opened_paths.append(Path(path))
+        if Path(path) == qdrant_dir and os.geteuid() == 0:
+            raise PermissionError(path)
+        return QdrantClient(path=path)
+
+    monkeypatch.setattr(indexing, "QdrantClient", track_client)
+    paths = [generation_dir, qdrant_dir, *qdrant_dir.rglob("*")]
+    modes = {path: path.stat().st_mode & 0o777 for path in paths}
+    try:
+        for path in paths:
+            path.chmod(0o555 if path.is_dir() else 0o444)
+        hits = search_corpus("Indigo River", tmp_path, embedder=embedder)
+        assert hits[0]["chunk_id"] == "doc-indigo-000"
+        assert len(opened_paths) == 2
+        original, temporary_copy = opened_paths
+        assert original == qdrant_dir
+        assert not temporary_copy.exists()
+        if os.geteuid() != 0:
+            assert not metadata_path.exists()
+            assert not vector_path.exists()
+    finally:
+        for path, mode in modes.items():
+            path.chmod(mode)
+
+
+def test_corrupt_compressed_sidecar_rebuilds(tmp_path: Path) -> None:
+    import zipfile
+
+    write_export(tmp_path, fixture_chunks())
+    embedder = FakeEmbedder()
+    index_corpus(tmp_path, embedder=embedder)
+    generation_dir, _ = indexing._current(tmp_path / ".rag")
+    vector_path = generation_dir / "fast_index_v1.npz"
+    # Replace compressed payload bytes inside the zip entry to trigger zlib.error on read.
+    raw = bytearray(vector_path.read_bytes())
+    with zipfile.ZipFile(vector_path, "r") as zf:
+        info = zf.getinfo("vectors.npy")
+        data_offset = info.header_offset + 30 + len(info.filename.encode()) + len(info.extra)
+        corrupt_end = min(len(raw), data_offset + max(8, info.compress_size // 2))
+        for idx in range(data_offset, corrupt_end):
+            raw[idx] ^= 0xFF
+    vector_path.write_bytes(bytes(raw))
+    indexing._FAST_INDEX_CACHE.clear()
+    indexing._VALIDATED_INDEX_CACHE.clear()
+    hits = search_corpus("Indigo River", tmp_path, embedder=embedder)
+    assert hits[0]["chunk_id"] == "doc-indigo-000"
+
+
+def test_warm_search_index_primes_embedding_and_search_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queries = []
+
+    class TrackingEmbedder(FakeEmbedder):
+        def query_embed(self, query: str):
+            queries.append(query)
+            yield from super().query_embed(query)
+
+    embedder = TrackingEmbedder()
+    write_export(tmp_path, fixture_chunks())
+    index_corpus(tmp_path, embedder=embedder)
+    monkeypatch.setattr(indexing, "_load_embedder", lambda model, cache: embedder)
+    assert indexing.warm_search_index(tmp_path) is embedder
+    assert queries == ["warmup"]
+
+    def reject_reload(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("search reloaded data that warm_search_index cached")
+
+    monkeypatch.setattr(indexing, "_read_fast_sidecar", reject_reload)
+    monkeypatch.setattr(indexing, "QdrantClient", reject_reload)
+    monkeypatch.setattr(indexing, "_load_corpus", reject_reload)
+    assert search_corpus("Indigo River", tmp_path, embedder=embedder)[0]["doc_id"] == "doc-indigo"
+    assert queries == ["warmup", "Indigo River"]
+
+
+@pytest.mark.parametrize("candidate_limit", [2, 5])
+def test_fast_hybrid_ranking_matches_local_qdrant(tmp_path: Path, candidate_limit: int) -> None:
+    texts = [
+        "Indigo River river opened in Tempe.",
+        "River_News about the indigo center.",
+        "Telescope maps, star maps, and calibration.",
+        "Telescope calibration notes from Tempe.",
+        "!!!",
+    ]
+    chunks = [
+        {"doc_id": f"doc-{index}", "chunk_id": f"chunk-{index}", "text": text}
+        for index, text in enumerate(texts)
+    ]
+    write_export(tmp_path, chunks)
+    embedder = FakeEmbedder()
+    index_corpus(tmp_path, embedder=embedder)
+    generation_dir, _ = indexing._current(tmp_path / ".rag")
+    question = "Indigo River Tempe"
+    client = QdrantClient(path=str(generation_dir / "qdrant"))
+    try:
+        dense = client.query_points(
+            collection_name=indexing.COLLECTION_NAME, query=next(embedder.query_embed(question)),
+            using=indexing.DENSE_VECTOR_NAME, limit=candidate_limit, with_payload=True,
+        ).points
+        expected = {}
+        for override in (None, "telescope telescope maps calibration"):
+            text = client.query_points(
+                collection_name=indexing.COLLECTION_NAME, query=models.TextQuery(text=override or question),
+                using=indexing.TEXT_FIELD, limit=candidate_limit, with_payload=True,
+            ).points
+            fused = indexing._weighted_rrf(dense, text, depth=candidate_limit)
+            expected[override] = [(hit["chunk_id"], hit["score"]) for hit in fused]
+    finally:
+        client.close()
+
+    for override, expected_hits in expected.items():
+        hits = search_corpus(
+            question, tmp_path, embedder=embedder, text_query=override, limit=candidate_limit,
+            candidate_limit=candidate_limit,
+        )
+        assert [(hit["chunk_id"], hit["score"]) for hit in hits] == expected_hits
 
 
 def test_qdrant_stores_only_compact_passage_payload(tmp_path: Path) -> None:
@@ -619,6 +879,7 @@ def test_search_rejects_changed_downloaded_model_artifact(tmp_path: Path) -> Non
     manifest = json.loads((rag_dir / "indexes" / json.loads((rag_dir / "current.json").read_text())["generation"] / "manifest.json").read_text())
     assert manifest["model_artifact_identity"]["revision"] == "immutable-revision"
     assert manifest["model_artifact_identity"]["files"]["model.onnx"] == hashlib.sha256(b"model weights v1").hexdigest()
+    assert search_corpus("Indigo River", tmp_path, rag_dir=rag_dir, embedder=first)
 
     tokenizer_file.write_bytes(b"tokenizer v2")
     with pytest.raises(RuntimeError, match="model artifact"):
@@ -646,6 +907,7 @@ def test_search_rejects_an_index_after_the_corpus_changes(tmp_path: Path) -> Non
     write_export(tmp_path, chunks)
     rag_dir = tmp_path / ".rag"
     index_corpus(tmp_path, rag_dir=rag_dir, embedder=FakeEmbedder())
+    assert search_corpus("Indigo River", tmp_path, rag_dir=rag_dir, embedder=FakeEmbedder())
     write_export(tmp_path, [dict(chunks[0], text="Changed source text.")])
 
     with pytest.raises(RuntimeError, match="stale"):

@@ -4,11 +4,14 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Iterator
+from unittest.mock import Mock, call
 
 import pytest
 
 from nextlab_rag import __main__ as cli
+from nextlab_rag import chat as chat_mod
 from nextlab_rag.answering import ABSTENTION_TEXT
 from nextlab_rag.chat import (
     CONVERSATIONAL_RAG_SYSTEM,
@@ -427,6 +430,63 @@ def test_local_cross_encoder_rejects_int8_v2_model() -> None:
         LocalCrossEncoderReranker("BAAI/bge-reranker-v2-m3-int8")
 
 
+@pytest.mark.parametrize("load_error", [None, OSError, TypeError])
+def test_local_cross_encoder_local_first_warmup_and_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+    load_error: type[Exception] | None,
+) -> None:
+    tokenizer = Mock(return_value={})
+    model = Mock()
+    model.to.return_value = model
+    model.eval.return_value = model
+    logits = model.return_value.logits.view(-1).float().cpu()
+    logits.tolist.side_effect = [[0.5], [0.5] * 16, [0.5]]
+    load_tokenizer = Mock(return_value=tokenizer)
+    load_model = Mock(return_value=model)
+    if load_error is not None:
+        load_tokenizer.side_effect = [load_error(), tokenizer]
+        load_model.side_effect = [load_error(), model]
+    monkeypatch.setattr(chat_mod, "torch", SimpleNamespace(float32="float32"))
+    monkeypatch.setattr(
+        chat_mod,
+        "transformers",
+        SimpleNamespace(
+            AutoTokenizer=SimpleNamespace(from_pretrained=load_tokenizer),
+            AutoModelForSequenceClassification=SimpleNamespace(from_pretrained=load_model),
+        ),
+    )
+
+    reranker = LocalCrossEncoderReranker("mock-reranker", device="cpu")
+    reranker.warmup()
+    model.assert_called_once_with()
+    tokenizer.assert_called_once_with(
+        [("Next Lab", "Next Lab at ASU")],
+        padding=True,
+        truncation=True,
+        max_length=64,
+        return_tensors="pt",
+    )
+
+    texts = [f"Passage {i}" for i in range(17)]
+    assert reranker.rerank("query", texts) == [0.5] * 17
+    batches = tokenizer.call_args_list[1:]
+    assert [len(batch.args[0]) for batch in batches] == [16, 1]
+    assert [batch.kwargs["max_length"] for batch in batches] == [384, 384]
+
+    tokenizer_loads = [call("mock-reranker", local_files_only=True)]
+    model_loads = [call("mock-reranker", dtype="float32", local_files_only=True)]
+    if load_error is not None:
+        tokenizer_loads.append(call("mock-reranker"))
+        model_loads.append(call("mock-reranker", dtype="float32"))
+    assert load_tokenizer.call_args_list == tokenizer_loads
+    assert load_model.call_args_list == model_loads
+
+    with pytest.raises(ValueError, match="batch_size"):
+        reranker.rerank("query", [], batch_size=0)
+    with pytest.raises(ValueError, match="max_length"):
+        reranker.rerank("query", texts, max_length=0)
+
+
 # ---------------------------------------------------------------------------
 # OpenAI HTTP backend & probe_openai_server
 # ---------------------------------------------------------------------------
@@ -438,6 +498,52 @@ def _start_mock_server(handler_cls: type[BaseHTTPRequestHandler]) -> tuple[Threa
     thread.start()
     host, port = server.server_address
     return server, f"http://{host}:{port}"
+
+
+def test_openai_backend_warmup() -> None:
+    received: list[tuple[str, dict[str, Any]]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append((self.path, body))
+            self.send_response(200 if self.path == "/v1/chat/completions" else 503)
+            self.end_headers()
+            self.wfile.write(b'{"choices":[{"message":{"content":""}}]}')
+
+    server, base = _start_mock_server(Handler)
+    backend = OpenAIChatBackend(base + "/v1", "nextlab-test", timeout=1.0)
+    try:
+        assert backend.warmup() is True
+        path, payload = received[0]
+        assert path == "/v1/chat/completions"
+        assert payload["stream"] is False
+        assert payload["messages"] == [{"role": "user", "content": "hi"}]
+        assert payload["temperature"] == 0.0
+        assert payload["top_p"] == 1.0
+        assert payload["max_tokens"] == 1
+        assert OpenAIChatBackend(base + "/unavailable", "nextlab-test").warmup() is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert backend.warmup(timeout=0.2) is False
+
+
+@pytest.mark.parametrize("status_line", [b"", b"invalid status line\r\n"], ids=["closed", "invalid-status"])
+def test_openai_backend_warmup_handles_invalid_http(status_line: bytes) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.wfile.write(status_line)
+
+    server, base = _start_mock_server(Handler)
+    try:
+        backend = OpenAIChatBackend(base + "/v1", "nextlab-test", timeout=1.0)
+        assert backend.warmup() is False
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_openai_backend_generate_stream_retry_and_probe() -> None:
@@ -688,6 +794,60 @@ def test_local_hf_backend_mocked_full_and_lora(tmp_path: Path, monkeypatch: pyte
 # ---------------------------------------------------------------------------
 # NextLabAssistant multi-turn orchestration & reranking
 # ---------------------------------------------------------------------------
+
+
+def test_assistant_candidate_limit_defaults_to_at_least_top_k(tmp_path: Path) -> None:
+    assistant = NextLabAssistant(tmp_path, _FakeBackend(), top_k=25)
+    assert assistant.candidate_limit == 25
+
+    with pytest.raises(ValueError, match="candidate_limit must be at least top_k"):
+        NextLabAssistant(tmp_path, _FakeBackend(), top_k=25, candidate_limit=10)
+
+
+def test_assistant_warmup_and_rerank_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    embedder = object()
+    warmed_embedder = object()
+    warm_index = Mock(return_value=warmed_embedder)
+    monkeypatch.setattr(chat_mod.indexing_mod, "warm_search_index", warm_index, raising=False)
+    reranker = Mock(spec=["warmup", "rerank"])
+    reranker.rerank.return_value = [0.5, 0.8]
+    assistant = NextLabAssistant(tmp_path, _FakeBackend(), embedder=embedder, reranker=reranker)
+
+    assert assistant.candidate_limit == 20
+    assistant.warmup(warmup_reranker=True)
+    warm_index.assert_called_once_with(
+        assistant.repo_root,
+        rag_dir=assistant.rag_dir,
+        model_name=assistant.embedding_model,
+        embedder=embedder,
+    )
+    assert assistant._embedder is warmed_embedder
+    reranker.warmup.assert_called_once_with()
+
+    sources = _sample_sources()
+    assert assistant._apply_rerank(sources, "query") == sources[::-1]
+    reranker.rerank.assert_called_once_with(
+        "query", [source["passage_text"] for source in sources], batch_size=16,
+    )
+
+
+def test_assistant_warmup_fallback_and_custom_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(chat_mod.indexing_mod, "warm_search_index", raising=False)
+    embedder = object()
+    load_embedder = Mock(return_value=embedder)
+    monkeypatch.setattr(chat_mod, "_load_embedder", load_embedder)
+    assistant = NextLabAssistant(tmp_path, _FakeBackend())
+    assistant.warmup()
+    assert assistant._embedder is embedder
+
+    load_embedder.reset_mock()
+    custom = NextLabAssistant(
+        tmp_path, _FakeBackend(), search_fn=lambda query: [], reranker=lambda query, texts: [],
+    )
+    custom.warmup(warmup_reranker=True)
+    load_embedder.assert_not_called()
 
 
 def test_assistant_multiturn_chat_rag_followup_refusal_and_rerank(tmp_path: Path) -> None:

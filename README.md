@@ -3,20 +3,24 @@
 Public code for the Next Lab collector, local RAG prototype, fine-tuning scripts, and local conversational assistant.
 
 - **Fine-tuned model (public on Hugging Face):** [`satyalyadav/nextlab-qwen3.5-0.8b`](https://huggingface.co/satyalyadav/nextlab-qwen3.5-0.8b) (BF16 weights and 775 MB 8-bit `Q8_0` GGUF for local `llama.cpp` inference; `51/70` [72.9%] on the fixed 70-question dev eval vs. `38/70` [54.3%] for base `Qwen3.5-0.8B` + RAG).
-- **Reviewed corpus dataset (private on Hugging Face):** [`satyalyadav/nextlab-corpus`](https://huggingface.co/datasets/satyalyadav/nextlab-corpus) (`v4/`, access required; kept private because public access to source pages does not grant blanket reuse rights). Check each record's rights and license fields.
+- **Reviewed corpus dataset (private on Hugging Face):** [`satyalyadav/nextlab-corpus`](https://huggingface.co/datasets/satyalyadav/nextlab-corpus) (`v5/`, access required; kept private because public access to source pages does not grant blanket reuse rights). Check each record's rights and license fields.
 
-The current export has 690 documents and 7,547 chunks. The current local index
-splits those chunks into 11,416 passages of at most 384 tokenizer tokens.
+The current export has 786 documents and 8,215 chunks. The current local index
+splits those chunks into 12,703 passages of at most 384 tokenizer tokens.
 
 Version 2.0 added a self-contained local release bundle at
 `release/nextlab-corpus-v2/` with JSONL tables, a BEIR-style benchmark, and a
 dataset card. Version 2.3 (`release/nextlab-corpus-v2.3/`) updated the corpus
-to 304 documents and 4,564 chunks, and version 4 (`release/nextlab-corpus-v4/`,
-uploaded to `v4/` in `satyalyadav/nextlab-corpus`) expands it to 690 documents,
+to 304 documents and 4,564 chunks, version 4 (`release/nextlab-corpus-v4/`,
+uploaded to `v4/` in `satyalyadav/nextlab-corpus`) expanded it to 690 documents,
 7,547 chunks, and 11,416 indexed passages (adding 386 new primary sources, 5
 revised documents including publisher accessibility text for the three annual
 reports, and 9 provenance-only captures, with all 4,564 historical chunks
-unchanged). The v3 eval files are
+unchanged), and version 5 (`release/nextlab-corpus-v5/`, uploaded to `v5/` in
+`satyalyadav/nextlab-corpus`) expands it to 786 documents, 8,215 chunks, and
+12,703 indexed passages (merging Phases 10 through 14 plus Lead Closeout Waves
+1 and 2 with 96 new primary and recovered sources, 22 revised documents, and 1
+provenance-only capture, while keeping all historical benchmark chunks intact). The v3 eval files are
 `eval/questions.v3.jsonl` (70 active dev questions plus 30 comparison-only test
 questions), `eval/fresh.v3.jsonl` (24 independent questions), and
 `eval/holdout.v4.jsonl` (30 clean candidate holdout questions, 27 answerable
@@ -36,16 +40,18 @@ python3 -m venv .venv
 python -m pip install -r requirements-rag.txt -r requirements-dev.txt
 hf auth login
 hf download satyalyadav/nextlab-corpus --repo-type dataset --local-dir . \
-  --include 'v4/**' --max-workers 1
-mv v4/dataset ./dataset
-mkdir -p .rag && mv v4/embeddings/current.json v4/embeddings/indexes .rag/
+  --include 'v5/**' --max-workers 1
+mv v5/dataset ./dataset
+mkdir -p .rag && mv v5/embeddings/current.json v5/embeddings/indexes .rag/
 python -m nextlab_rag search 'What is ASUniverse?'
 ```
 
-The private `v4/` bundle includes a roughly 58 MB Qdrant index (`11,416` passages)
-matching the redacted `v4/dataset/` corpus hashes. Search uses
+The private `v5/` bundle includes a roughly 64 MB Qdrant index (`12,703` passages)
+matching the redacted `v5/dataset/` corpus hashes. Search uses
 it when its corpus, model, schema, and pinned library signatures match. The
-first query may download model files into ignored `.rag/cache`.
+first query may download model files into ignored `.rag/cache` and builds a
+local in-memory fast-index cache (`fast_index_v1.npz` and `fast_index_v1.json`)
+inside the index directory for warm sub-100 ms retrieval.
 
 Search runs a dense query and a BM25 query, fuses the ranked lists, and reranks
 the top 50 passages with `BAAI/bge-reranker-v2-m3-int8`. The first reranked

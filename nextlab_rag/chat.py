@@ -13,6 +13,7 @@ Importing this module stays lightweight: ``torch``, ``transformers`` and
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import os
 import re
@@ -25,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Protocol, Sequence
 
+from . import indexing as indexing_mod
 from .answering import (
     ABSTENTION_TEXT,
     NOT_FOUND_TEXT,
@@ -774,7 +776,7 @@ def _read_limited(response: Any, deadline: float, limit: int = _MAX_RESPONSE_BYT
         _set_socket_timeout(response, remaining)
         try:
             chunk = read(min(64 * 1024, limit + 1 - len(raw)))
-        except (TimeoutError, OSError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise RagError("chat endpoint request failed or timed out") from exc
         if not chunk:
             break
@@ -809,7 +811,7 @@ def _iter_sse_contents(response: Any, deadline: float) -> Iterator[str]:
         _set_socket_timeout(response, remaining)
         try:
             line = response.readline()
-        except (TimeoutError, OSError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise RagError("chat endpoint request failed or timed out") from exc
         if not line:
             return
@@ -954,7 +956,7 @@ class OpenAIChatBackend:
                 if code in (400, 422) and index + 1 < len(attempts):
                     continue
                 raise RagError(f"chat endpoint returned HTTP {code}") from None
-            except (urllib.error.URLError, TimeoutError, OSError):
+            except (OSError, http.client.HTTPException):
                 raise RagError("chat endpoint request failed or timed out") from None
         raise RagError(f"chat endpoint returned HTTP {last_code}")
 
@@ -993,6 +995,22 @@ class OpenAIChatBackend:
         if not text.strip():
             raise RagError("chat endpoint returned an empty answer")
         return text.strip() if self.enable_thinking else strip_thinking(text)
+
+    def warmup(self, *, timeout: float = 10.0) -> bool:
+        payload = self._payload(
+            [{"role": "user", "content": "hi"}],
+            stream=False,
+            temperature=0.0,
+            top_p=1.0,
+            max_tokens=1,
+        )
+        deadline = time.monotonic() + min(self.timeout, timeout)
+        try:
+            with contextlib.closing(self._open(payload, deadline, stream=False)) as response:
+                _read_limited(response, deadline)
+        except (RagError, OSError, http.client.HTTPException):
+            return False
+        return True
 
     def stream(
         self,
@@ -1357,51 +1375,71 @@ class LocalCrossEncoderReranker:
 
                 transformers = _transformers
             device, dtype = self._target_device()
-            tokenizer = transformers.AutoTokenizer.from_pretrained(self.model_name)
-            model = transformers.AutoModelForSequenceClassification.from_pretrained(
-                self.model_name, dtype=dtype
-            )
+            try:
+                tokenizer = transformers.AutoTokenizer.from_pretrained(
+                    self.model_name, local_files_only=True
+                )
+            except (OSError, TypeError):
+                tokenizer = transformers.AutoTokenizer.from_pretrained(self.model_name)
+            try:
+                model = transformers.AutoModelForSequenceClassification.from_pretrained(
+                    self.model_name, dtype=dtype, local_files_only=True
+                )
+            except (OSError, TypeError):
+                model = transformers.AutoModelForSequenceClassification.from_pretrained(
+                    self.model_name, dtype=dtype
+                )
             model = model.to(device).eval()
             self._torch = torch
             self._tokenizer = tokenizer
             self._model = model
             return tokenizer, model
 
+    def warmup(self) -> None:
+        self._load()
+        self.rerank("Next Lab", ["Next Lab at ASU"], batch_size=1, max_length=64)
+
     def rerank(
         self,
         query: str,
         texts: Sequence[str],
         *,
-        batch_size: int = 8,
+        batch_size: int = 16,
+        max_length: int = 384,
     ) -> list[float]:
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+        if max_length < 1:
+            raise ValueError("max_length must be at least 1")
         if not texts:
             return []
         tokenizer, model = self._load()
         scores: list[float] = []
-        for start in range(0, len(texts), batch_size):
-            batch = list(texts[start : start + batch_size])
-            inputs = tokenizer(
-                [(query, text) for text in batch],
-                padding=True,
-                truncation=True,
-                max_length=512,
-                return_tensors="pt",
-            )
-            if hasattr(inputs, "to"):
-                inputs = inputs.to(model.device)
-            elif isinstance(inputs, dict):
-                inputs = {
-                    key: (value.to(model.device) if hasattr(value, "to") else value)
-                    for key, value in inputs.items()
-                }
-            context = (
-                self._torch.inference_mode()
-                if hasattr(self._torch, "inference_mode")
-                else contextlib.nullcontext()
-            )
-            with context:
-                logits = model(**inputs).logits.view(-1).float().cpu().tolist()
-            scores.extend(float(value) for value in logits)
+        with self._lock:
+            for start in range(0, len(texts), batch_size):
+                batch = list(texts[start : start + batch_size])
+                inputs = tokenizer(
+                    [(query, text) for text in batch],
+                    padding=True,
+                    truncation=True,
+                    max_length=max_length,
+                    return_tensors="pt",
+                )
+                if hasattr(inputs, "to"):
+                    inputs = inputs.to(model.device)
+                elif isinstance(inputs, dict):
+                    inputs = {
+                        key: (value.to(model.device) if hasattr(value, "to") else value)
+                        for key, value in inputs.items()
+                    }
+                context = (
+                    self._torch.inference_mode()
+                    if hasattr(self._torch, "inference_mode")
+                    else contextlib.nullcontext()
+                )
+                with context:
+                    logits = model(**inputs).logits.view(-1).float().cpu().tolist()
+                scores.extend(float(value) for value in logits)
         return scores
 
 
@@ -1418,7 +1456,7 @@ class NextLabAssistant:
         mode: str = "auto",
         rag_style: str = "natural",
         top_k: int = 5,
-        candidate_limit: int = 40,
+        candidate_limit: int | None = None,
         rerank: bool = False,
         rerank_model: str = DEFAULT_RERANK_MODEL,
         rerank_device: str = "auto",
@@ -1433,7 +1471,8 @@ class NextLabAssistant:
             raise ValueError(f"rag_style must be one of {VALID_RAG_STYLES}")
         if top_k < 1 or top_k > 50:
             raise ValueError("top_k must be between 1 and 50")
-        if candidate_limit < top_k:
+        effective_candidate_limit = max(20, int(top_k)) if candidate_limit is None else int(candidate_limit)
+        if effective_candidate_limit < top_k:
             raise ValueError("candidate_limit must be at least top_k")
         if max_history_turns < 0:
             raise ValueError("max_history_turns must not be negative")
@@ -1444,7 +1483,7 @@ class NextLabAssistant:
         self.mode = mode
         self.rag_style = rag_style
         self.top_k = int(top_k)
-        self.candidate_limit = int(candidate_limit)
+        self.candidate_limit = effective_candidate_limit
         self.rerank = bool(rerank)
         self.rerank_model = rerank_model
         self.rerank_device = rerank_device
@@ -1471,6 +1510,23 @@ class NextLabAssistant:
 
     def set_rerank(self, enabled: bool) -> None:
         self.rerank = bool(enabled)
+
+    def warmup(self, *, warmup_reranker: bool = False) -> None:
+        if self._search_fn is None:
+            warm_search_index = getattr(indexing_mod, "warm_search_index", None)
+            if warm_search_index is None:
+                self._embedder_instance()
+            else:
+                self._embedder = warm_search_index(
+                    self.repo_root,
+                    rag_dir=self.rag_dir,
+                    model_name=self.embedding_model,
+                    embedder=self._embedder,
+                )
+        if warmup_reranker:
+            reranker = self._reranker_instance()
+            if hasattr(reranker, "warmup"):
+                reranker.warmup()
 
     def _embedder_instance(self) -> Any:
         if self._embedder is None:
@@ -1516,7 +1572,7 @@ class NextLabAssistant:
         texts = [str(source.get("passage_text") or "") for source in sources]
         if hasattr(reranker, "rerank"):
             try:
-                scores = reranker.rerank(query, texts, batch_size=8)
+                scores = reranker.rerank(query, texts, batch_size=16)
             except TypeError:
                 scores = reranker.rerank(query, texts)
         elif callable(reranker):

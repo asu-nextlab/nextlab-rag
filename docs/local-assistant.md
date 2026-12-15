@@ -12,9 +12,9 @@ hf download satyalyadav/nextlab-qwen3.5-0.8b \
   --include 'nextlab-qwen35-0.8b-w4-51-Q8_0.gguf'
 ```
 
-- Index: the local Qdrant store in `.rag/` with 11,416 passages across 690 documents (distributed in the private [`satyalyadav/nextlab-corpus`](https://huggingface.co/datasets/satyalyadav/nextlab-corpus) dataset under `v4/`).
+- Index: `.rag/` holds the active corpus index. The private `v5/` release has the latest corpus (786 documents, 8,215 chunks) and Qdrant index (12,703 passages). [satyalyadav/nextlab-corpus](https://huggingface.co/datasets/satyalyadav/nextlab-corpus)
 - Embeddings: FastEmbed `BAAI/bge-small-en-v1.5`, loaded once per session.
-- Reranker: `BAAI/bge-reranker-base`, off by default in the CLI (enabled automatically in the Gradio demo when `llama-server` is active).
+- Reranker: `BAAI/bge-reranker-base`, off by default in both the CLI and Gradio demo to keep responses fast and stay well inside the 4 GB VRAM and 6.7 GiB WSL RAM limits (enable with `--rerank`, `NEXTLAB_RERANK=1`, or the UI checkbox; when enabled at demo startup it warms in the background).
 
 Generation runs in one of three modes:
 
@@ -26,29 +26,21 @@ RAG answers come in two styles: `natural` (2 to 4 sentences with `[S1]` citation
 
 ## Option A: GGUF server (recommended)
 
-Both steps use the exported GGUF and keep VRAM low. Weights live on the GPU and the process does not load torch.
+For the web UI, run `demo/run.sh`. It reuses a healthy local server or starts one when the GGUF and `llama-server` are available. Ctrl-C stops the demo and any server it started. Set `NEXTLAB_NO_AUTO_LLAMA=1` to skip auto-start. The demo warms the in-memory dense and BM25 index and sends a short request to prime the server before opening the UI.
 
-Terminal 1:
+For the terminal CLI, start the server in one terminal.
 
 ```bash
 scripts/serve-local-gguf.sh
 ```
 
-The script prints the endpoint and model path, then serves on `http://127.0.0.1:8081/v1`. Validate paths without starting the server with `scripts/serve-local-gguf.sh --check`.
+The script looks for `LLAMA_SERVER_BIN`, then the newest executable `llama-prism-*` build in `~/3050ti-lab/runtime/`, then `llama-server` on `PATH`. It prints the endpoint and model path, then serves on `http://127.0.0.1:8081/v1` by default. Use `scripts/serve-local-gguf.sh --check` to print and validate the resolved command.
 
-Terminal 2, terminal CLI:
+Connect from a second terminal.
 
 ```bash
 training/.venv-train/bin/python -m nextlab_rag chat --base-url http://127.0.0.1:8081/v1
 ```
-
-Or the web UI:
-
-```bash
-demo/run.sh
-```
-
-`demo/run.sh` probes `http://127.0.0.1:8081/health` and uses the running server automatically when no model override is set.
 
 ## Option B: direct Hugging Face
 
@@ -59,10 +51,10 @@ training/.venv-train/bin/python -m nextlab_rag chat
 ```
 
 ```bash
-demo/run.sh
+demo/run.sh --model-path ~/.local/share/nextlab-models/nextlab-qwen35-0.8b-w4-51/hf
 ```
 
-Add `--4bit` to the CLI for NF4 loading, the lowest VRAM option. `demo/run.sh` falls back to these weights when no `llama-server` is running.
+Add `--4bit` to the CLI for NF4 loading to reduce VRAM use. `demo/run.sh` falls back to the local HF weights when it cannot reuse a healthy server and auto-start is disabled or unavailable.
 
 ## CLI usage
 
@@ -99,14 +91,15 @@ Slash commands inside the REPL:
 - `NEXTLAB_ADAPTER`: LoRA adapter directory, lower priority than `NEXTLAB_MODEL_PATH`.
 - `NEXTLAB_GGUF_PATH`: GGUF file the launcher serves.
 - `NEXTLAB_LLAMA_PORT`: port for `llama-server` and the `demo/run.sh` health probe. Defaults to 8081.
+- `NEXTLAB_NO_AUTO_LLAMA=1` skips starting a local server. The demo can still reuse a healthy server.
 - `NEXTLAB_RERANK=1`: enable the reranker. `NEXTLAB_NO_RERANK=1` wins if both are set.
 - `LLAMA_SERVER_BIN`: alternate `llama-server` binary.
 - `CTX_SIZE`: server context size, 8192 by default.
 
-## Memory notes
+## Memory and speed
 
-- The Q8_0 GGUF is 775 MB on disk and uses about 1.0 GiB VRAM and 0.4 GiB WSL RAM with an 8k context, leaving room to spare on a 4 GB card.
-- Keep `--parallel 1` and the 8k context. Larger context or extra slots raise VRAM use.
+- The 775 MB Q8_0 GGUF runs with all layers on the GPU, one slot, and an 8k context. Larger contexts or extra slots raise VRAM use.
+- The server batches prompt processing and caches prompt tokens. The demo keeps the hybrid index in WSL RAM for subsequent RAG turns.
 - Do not load `BAAI/bge-reranker-v2-m3-int8`. The code never selects it. If reranking is on, `BAAI/bge-reranker-base` runs on CPU when free VRAM is under 1 GiB.
-- The reranker is off by default because the assistant answers well without it and it costs RAM and latency.
+- Set `NEXTLAB_NO_RERANK=1` to save RAM and skip reranking latency.
 - The direct HF BF16 path loads torch and the full model (about 1.7 GiB VRAM and 1.7 GiB WSL RAM). Prefer Option A when RAM is tight.

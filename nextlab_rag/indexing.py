@@ -3,23 +3,34 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
+import re
 import resource
 import signal
 import shutil
 import socket
+import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+import zlib
+from collections import Counter
+from contextlib import ExitStack, contextmanager, suppress
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib.metadata import version
 from itertools import islice
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Iterator
+from zipfile import BadZipFile
 
+import numpy as np
 from qdrant_client import QdrantClient, models
+from qdrant_client.local.distances import EPSILON
+from qdrant_client.local.qdrant_local import QdrantLocal
 
 from .errors import IndexNotReadyError, RagError
 
@@ -39,6 +50,14 @@ _REQUIRED_FILES = (
     "provenance.jsonl",
     "review/correction-ledger.jsonl",
 )
+_UNCERTAINTIES_FILE = "review/uncertainties.jsonl"
+_TOKEN_RE = re.compile(r"[^\W_]+")
+_DOC_LEN_BITS = 13
+_BM25_K1 = 1.2
+_BM25_B = 0.75
+_MODEL_METADATA: dict[str, tuple[str, str]] = {}
+_MODEL_FILE_HASHES: dict[tuple[str, int, int, int, int], str] = {}
+_CACHE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -58,6 +77,9 @@ class Corpus:
     uncertainties: list[dict[str, Any]]
     uncertainties_by_doc: dict[str, list[dict[str, Any]]]
     file_hashes: dict[str, str]
+
+
+_VALIDATED_INDEX_CACHE: dict[tuple[Any, ...], tuple[Path, dict[str, Any], Corpus]] = {}
 
 
 class CheckpointTimeoutError(RagError):
@@ -151,20 +173,42 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _load_corpus(dataset_dir: Path) -> Corpus:
+def _stat_signature(stat: os.stat_result) -> tuple[int, int, int, int]:
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _must_hash(stat: os.stat_result, now_ns: int) -> bool:
+    return stat.st_size <= 1024 * 1024 or now_ns - stat.st_mtime_ns <= 2_000_000_000
+
+
+def _corpus_paths(dataset_dir: Path) -> dict[str, Path]:
     paths: dict[str, Path] = {name: dataset_dir / name for name in _REQUIRED_FILES}
-    optional_uncertainties = dataset_dir / "review/uncertainties.jsonl"
+    optional_uncertainties = dataset_dir / _UNCERTAINTIES_FILE
     if optional_uncertainties.is_file():
-        paths["review/uncertainties.jsonl"] = optional_uncertainties
+        paths[_UNCERTAINTIES_FILE] = optional_uncertainties
     for name, path in paths.items():
         if not path.is_file():
             raise RagError(f"required reviewed export file is missing: {name}")
+    return paths
 
+
+def _corpus_files_signature(dataset_dir: Path) -> tuple[tuple[Any, ...], ...]:
+    now_ns = time.time_ns()
+    rows = []
+    for name, path in _corpus_paths(dataset_dir).items():
+        stat = path.stat()
+        digest = _sha256(path) if _must_hash(stat, now_ns) else None
+        rows.append((name, *_stat_signature(stat), digest))
+    return tuple(rows)
+
+
+def _load_corpus(dataset_dir: Path) -> Corpus:
+    paths = _corpus_paths(dataset_dir)
     chunks = _jsonl(paths["chunks.jsonl"])
     documents = _unique_by(_jsonl(paths["documents.jsonl"]), "doc_id", "documents")
     provenance = _unique_by(_jsonl(paths["provenance.jsonl"]), "doc_id", "provenance")
     corrections = _unique_by(_jsonl(paths["review/correction-ledger.jsonl"]), "correction_id", "correction ledger")
-    uncertainties = _jsonl(optional_uncertainties) if optional_uncertainties.is_file() else []
+    uncertainties = _jsonl(paths[_UNCERTAINTIES_FILE]) if _UNCERTAINTIES_FILE in paths else []
     chunks_by_id: dict[str, dict[str, Any]] = {}
     for chunk in chunks:
         chunk_id = chunk.get("chunk_id")
@@ -201,16 +245,38 @@ def _corpus_fingerprint(file_hashes: dict[str, str]) -> str:
 
 
 def _model_metadata(model_name: str) -> tuple[str, str]:
+    key = model_name.casefold()
+    with _CACHE_LOCK:
+        cached = _MODEL_METADATA.get(key)
+    if cached is not None and cached[0] == version("fastembed"):
+        return cached
     try:
         from fastembed import TextEmbedding
     except ImportError as exc:
         raise RagError("FastEmbed is missing; install requirements-rag.txt") from exc
     entries = TextEmbedding.list_supported_models()
-    entry = next((row for row in entries if row.get("model", "").casefold() == model_name.casefold()), None)
+    entry = next((row for row in entries if row.get("model", "").casefold() == key), None)
     if entry is None:
         raise RagError(f"FastEmbed does not list the embedding model {model_name!r}")
     descriptor = json.dumps(entry, sort_keys=True, separators=(",", ":"), default=str).encode()
-    return version("fastembed"), hashlib.sha256(descriptor).hexdigest()
+    metadata = version("fastembed"), hashlib.sha256(descriptor).hexdigest()
+    with _CACHE_LOCK:
+        _MODEL_METADATA[key] = metadata
+    return metadata
+
+
+def _model_file_hash(path: Path, now_ns: int) -> str:
+    stat = path.stat()
+    if _must_hash(stat, now_ns):
+        return _sha256(path)
+    key = (str(path), *_stat_signature(stat))
+    with _CACHE_LOCK:
+        digest = _MODEL_FILE_HASHES.get(key)
+    if digest is None:
+        digest = _sha256(path)
+        with _CACHE_LOCK:
+            _MODEL_FILE_HASHES[key] = digest
+    return digest
 
 
 def _model_artifact_identity(model_name: str, embedder: Any) -> dict[str, Any]:
@@ -219,8 +285,9 @@ def _model_artifact_identity(model_name: str, embedder: Any) -> dict[str, Any]:
     model_dir_value = getattr(model, "_model_dir", None)
     if model_dir_value is not None:
         model_dir = Path(model_dir_value).resolve()
+        now_ns = time.time_ns()
         files = {
-            path.relative_to(model_dir).as_posix(): _sha256(path)
+            path.relative_to(model_dir).as_posix(): _model_file_hash(path, now_ns)
             for path in sorted(model_dir.rglob("*"))
             if path.is_file()
         }
@@ -384,11 +451,14 @@ def _index_lock(rag_dir: Path) -> Iterator[None]:
 
 
 def _load_embedder(model_name: str, cache_dir: Path) -> Any:
-    os.environ.setdefault("OMP_NUM_THREADS", "1")
-    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-    os.environ.setdefault("MKL_NUM_THREADS", "1")
-    os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
-    os.environ.setdefault("ORT_NUM_THREADS", "1")
+    try:
+        threads = max(1, int(os.environ.get("NEXTLAB_EMBED_THREADS", "4")))
+    except ValueError as exc:
+        raise RagError("NEXTLAB_EMBED_THREADS must be an integer") from exc
+    for variable in (
+        "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "ORT_NUM_THREADS"
+    ):
+        os.environ.setdefault(variable, str(threads))
     try:
         from fastembed import TextEmbedding
     except ImportError as exc:
@@ -396,7 +466,7 @@ def _load_embedder(model_name: str, cache_dir: Path) -> Any:
     return TextEmbedding(
         model_name=model_name,
         cache_dir=str(cache_dir),
-        threads=1,
+        threads=threads,
         providers=["CPUExecutionProvider"],
     )
 
@@ -747,6 +817,7 @@ def _index_corpus(
         indexes = storage / "indexes"
         indexes.mkdir(parents=True, exist_ok=True)
         generation_dir = indexes / generation
+        _rebuild_fast_index(stage, stage_manifest)
         os.replace(stage, generation_dir)
         _atomic_json(storage / "current.json", {"generation": generation})
         for old_generation in indexes.iterdir():
@@ -774,16 +845,32 @@ def _validate_current_index(
     generation_dir, manifest = active
     if manifest.get("schema_version") != SCHEMA_VERSION:
         raise IndexNotReadyError("active index uses an old payload schema; run index")
-    dataset = repo_root / "dataset"
-    corpus = _load_corpus(dataset)
-    qdrant_version = version("qdrant-client")
-    fastembed_version, registry_hash = _model_metadata(model_name)
+    if manifest.get("status") != "complete":
+        raise IndexNotReadyError("the active index is partial; run python -m nextlab_rag index")
     if manifest.get("embedding_model") != model_name:
         raise IndexNotReadyError(
             f"index model mismatch: active index uses {manifest.get('embedding_model')!r}, requested {model_name!r}"
         )
     if manifest.get("model_artifact_identity") != model_artifact_identity:
         raise IndexNotReadyError("active index model artifact changed; run index")
+    qdrant_version = version("qdrant-client")
+    fastembed_version, registry_hash = _model_metadata(model_name)
+    if manifest.get("qdrant_client_version") != qdrant_version or manifest.get("fastembed_version") != fastembed_version:
+        raise IndexNotReadyError("the active index uses different library versions; re-run index")
+
+    dataset = repo_root / "dataset"
+    identity_json = json.dumps(model_artifact_identity, sort_keys=True, separators=(",", ":"))
+    key = (
+        str(repo_root),
+        str(storage),
+        model_name,
+        generation_dir.name,
+        _corpus_files_signature(dataset),
+        hashlib.sha256(identity_json.encode()).hexdigest(),
+    )
+    with _CACHE_LOCK:
+        cached = _VALIDATED_INDEX_CACHE.get(key)
+    corpus = cached[2] if cached is not None else _load_corpus(dataset)
     signature = _signature(
         corpus.file_hashes,
         model_name,
@@ -792,13 +879,14 @@ def _validate_current_index(
         registry_hash,
         model_artifact_identity,
     )
-    if manifest.get("status") != "complete":
-        raise IndexNotReadyError("the active index is partial; run python -m nextlab_rag index")
     if manifest.get("corpus_files") != corpus.file_hashes or manifest.get("signature") != signature:
         raise IndexNotReadyError("the active index is stale for the current corpus or package versions; run index")
-    if manifest.get("qdrant_client_version") != qdrant_version or manifest.get("fastembed_version") != fastembed_version:
-        raise IndexNotReadyError("the active index uses different library versions; re-run index")
-    return generation_dir, manifest, corpus
+    validated = generation_dir, manifest, corpus
+    with _CACHE_LOCK:
+        _VALIDATED_INDEX_CACHE[key] = validated
+        if len(_VALIDATED_INDEX_CACHE) > 4:
+            del _VALIDATED_INDEX_CACHE[next(iter(_VALIDATED_INDEX_CACHE))]
+    return validated
 
 
 _RERANKERS: dict[tuple[str, str], Any] = {}
@@ -828,6 +916,246 @@ def _weighted_rrf(
         {**payloads[chunk_id], "score": scores[chunk_id]}
         for chunk_id in ordered
     ]
+
+
+def _round_doc_len(length: int) -> int:
+    lost_bits = max(length.bit_length() - _DOC_LEN_BITS, 0)
+    step = 1 << lost_bits
+    return (length // step) * step
+
+
+class _FastHybridIndex:
+    def __init__(self, vectors: np.ndarray, payloads: list[dict[str, Any]]) -> None:
+        self.vectors = vectors
+        norms = np.linalg.norm(vectors, axis=-1, keepdims=True)
+        self.vectors /= np.where(norms != 0.0, norms, EPSILON)
+        self.payloads = payloads
+        self.num_docs = len(payloads)
+        doc_lens = np.zeros(self.num_docs, dtype=np.int32)
+        postings: dict[str, tuple[list[int], list[int]]] = {}
+        for index, payload in enumerate(payloads):
+            tokens = [match.lower() for match in _TOKEN_RE.findall(payload.get(TEXT_FIELD, ""))]
+            doc_lens[index] = _round_doc_len(len(tokens))
+            for term, count in Counter(tokens).items():
+                indices, frequencies = postings.setdefault(term, ([], []))
+                indices.append(index)
+                frequencies.append(count)
+        self.postings = {
+            term: (np.array(indices, dtype=np.int32), np.array(frequencies, dtype=np.float64))
+            for term, (indices, frequencies) in postings.items()
+        }
+        # Qdrant excludes passages without tokens from its BM25 statistics.
+        text_doc_lens = doc_lens[doc_lens != 0]
+        self.num_text_docs = len(text_doc_lens)
+        avg_doc_len = float(text_doc_lens.mean()) if self.num_text_docs else 1.0
+        self.doc_norms = _BM25_K1 * (1.0 - _BM25_B + _BM25_B * doc_lens / avg_doc_len)
+
+    def _dense_top(self, query_vector: Any, depth: int) -> np.ndarray:
+        query = np.asarray(query_vector, dtype=np.float64)
+        if np.isnan(query).any():
+            raise ValueError("Query vector must not contain NaN")
+        norm = np.linalg.norm(query)
+        query = query / (norm if norm != 0.0 else EPSILON)
+        scores = np.dot(self.vectors, query)
+        return np.argsort(scores)[::-1][:depth]
+
+    def _text_top(self, query: str, depth: int) -> np.ndarray:
+        scores = np.zeros(self.num_docs, dtype=np.float64)
+        terms = {match.lower() for match in _TOKEN_RE.findall(query)}
+        for term in terms:
+            posting = self.postings.get(term)
+            if posting is None:
+                continue
+            indices, tf = posting
+            df = len(indices)
+            idf = math.log((self.num_text_docs - df + 0.5) / (df + 0.5) + 1.0)
+            scores[indices] += idf * tf * (_BM25_K1 + 1.0) / (tf + self.doc_norms[indices])
+        matches = np.flatnonzero(scores)
+        return matches[np.lexsort((matches, -scores[matches]))[:depth]]
+
+    def search(self, query_vector: Any, bm25_query: str, candidate_limit: int) -> list[dict[str, Any]]:
+        if not self.num_docs:
+            return []
+        depth = min(candidate_limit, self.num_docs)
+        dense = [SimpleNamespace(payload=self.payloads[index]) for index in self._dense_top(query_vector, depth)]
+        text = [SimpleNamespace(payload=self.payloads[index]) for index in self._text_top(bm25_query, depth)]
+        return _weighted_rrf(dense, text, dense_weight=1.0, text_weight=1.0, rrf_k=2, depth=depth)
+
+
+_FAST_INDEX_FILENAME = "fast_index_v1"
+_FAST_INDEX_VERSION = 2
+_QdrantStat = tuple[int, int, int]
+_FAST_INDEX_CACHE: dict[tuple[str, str, _QdrantStat], _FastHybridIndex] = {}
+
+
+def _qdrant_stat(generation_dir: Path) -> _QdrantStat | None:
+    try:
+        stat = (generation_dir / "qdrant" / "collection" / COLLECTION_NAME / "storage.sqlite").stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _read_fast_sidecar(
+    generation_dir: Path, manifest: dict[str, Any], qdrant_stat: _QdrantStat | None
+) -> _FastHybridIndex | None:
+    if qdrant_stat is None:
+        return None
+    try:
+        metadata = _read_json(generation_dir / f"{_FAST_INDEX_FILENAME}.json")
+        count = manifest["passage_count"]
+        if (
+            metadata is None
+            or metadata.get("version") != _FAST_INDEX_VERSION
+            or metadata.get("signature") != manifest["signature"]
+            or metadata.get("passage_count") != count
+            or metadata.get("qdrant_stat") != list(qdrant_stat)
+        ):
+            return None
+        payloads = metadata.get("payloads")
+        if not isinstance(payloads, list) or len(payloads) != count or not all(
+            isinstance(payload, dict) and isinstance(payload.get(TEXT_FIELD), str) for payload in payloads
+        ):
+            return None
+        with np.load(generation_dir / f"{_FAST_INDEX_FILENAME}.npz", allow_pickle=False) as arrays:
+            vectors = arrays["vectors"]
+            residual = arrays["residual"]
+            precision_indices = arrays["precision_indices"]
+            precision_values = arrays["precision_values"]
+        if (
+            vectors.dtype != np.float32
+            or vectors.shape != (count, manifest["dense_dimension"])
+            or residual.dtype != np.float32
+            or residual.shape != vectors.shape
+            or precision_indices.dtype != np.int64
+            or precision_indices.ndim != 1
+            or precision_values.dtype != np.float64
+            or precision_values.shape != precision_indices.shape
+            or np.any((precision_indices < 0) | (precision_indices >= vectors.size))
+        ):
+            return None
+        restored = vectors.astype(np.float64)
+        restored += residual
+        restored.flat[precision_indices] = precision_values
+    except (OSError, ValueError, TypeError, RagError, KeyError, EOFError, BadZipFile, zlib.error):
+        return None
+    return _FastHybridIndex(restored, payloads)
+
+
+def _write_fast_sidecar(
+    generation_dir: Path, manifest: dict[str, Any], vectors: np.ndarray,
+    payloads: list[dict[str, Any]], qdrant_stat: _QdrantStat | None,
+) -> None:
+    vectors_path = generation_dir / f"{_FAST_INDEX_FILENAME}.npz"
+    temporary = vectors_path.with_suffix(".npz.tmp")
+    try:
+        with temporary.open("wb") as stream:
+            compact = vectors.astype(np.float32)
+            residual = (vectors - compact).astype(np.float32)
+            # Two float32 values can still lose the lowest bits of a float64 value.
+            precision_indices = np.flatnonzero(vectors != compact.astype(np.float64) + residual)
+            np.savez_compressed(
+                stream,
+                vectors=compact,
+                residual=residual,
+                precision_indices=precision_indices.astype(np.int64, copy=False),
+                precision_values=vectors.flat[precision_indices],
+            )
+        os.replace(temporary, vectors_path)
+        _atomic_json(generation_dir / f"{_FAST_INDEX_FILENAME}.json", {
+            "version": _FAST_INDEX_VERSION,
+            "signature": manifest["signature"],
+            "passage_count": len(payloads),
+            "qdrant_stat": qdrant_stat,
+            "payloads": payloads,
+        })
+    except OSError:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
+
+
+def _rebuild_fast_index(
+    generation_dir: Path, manifest: dict[str, Any]
+) -> tuple[_FastHybridIndex, _QdrantStat | None]:
+    qdrant_dir = generation_dir / "qdrant"
+    with ExitStack() as stack:
+        try:
+            client = QdrantClient(path=str(qdrant_dir))
+        except OSError:
+            # Local Qdrant needs a writable lock even when the collection is only read.
+            copy_dir = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "qdrant"
+            shutil.copytree(qdrant_dir, copy_dir)
+            copy_dir.chmod(0o700)
+            for path in copy_dir.rglob("*"):
+                path.chmod(0o700 if path.is_dir() else 0o600)
+            client = QdrantClient(path=str(copy_dir))
+        stack.callback(client.close)
+        count = _collection_count(client)
+        if count != manifest.get("passage_count"):
+            raise IndexNotReadyError("the active collection is partial or contains stale points; run index")
+        vectors = np.empty((count, manifest["dense_dimension"]), dtype=np.float64)
+        payloads: list[dict[str, Any]] = [{}] * count
+        local = client._client
+        assert isinstance(local, QdrantLocal)
+        # Scroll returns point ID order. Qdrant scores in its persisted row order.
+        row_indices = local.collections[COLLECTION_NAME].ids
+        offset = None
+        while count:
+            points, offset = client.scroll(
+                collection_name=COLLECTION_NAME, limit=1024, offset=offset, with_payload=True, with_vectors=True,
+            )
+            for point in points:
+                vector = point.vector
+                if not isinstance(vector, dict) or DENSE_VECTOR_NAME not in vector:
+                    raise IndexNotReadyError("an active passage is missing its dense vector; run index")
+                row = row_indices[point.id]
+                vectors[row] = vector[DENSE_VECTOR_NAME]
+                payloads[row] = point.payload or {}
+            if offset is None:
+                break
+    qdrant_stat = _qdrant_stat(generation_dir)
+    _write_fast_sidecar(generation_dir, manifest, vectors, payloads, qdrant_stat)
+    return _FastHybridIndex(vectors, payloads), qdrant_stat
+
+
+def _load_fast_index(generation_dir: Path, manifest: dict[str, Any]) -> _FastHybridIndex:
+    path = str(generation_dir.resolve())
+    signature = manifest["signature"]
+    qdrant_stat = _qdrant_stat(generation_dir)
+    if qdrant_stat is not None:
+        with _CACHE_LOCK:
+            cached = _FAST_INDEX_CACHE.get((path, signature, qdrant_stat))
+        if cached is not None and cached.num_docs == manifest.get("passage_count"):
+            return cached
+    index = _read_fast_sidecar(generation_dir, manifest, qdrant_stat)
+    if index is None:
+        index, qdrant_stat = _rebuild_fast_index(generation_dir, manifest)
+    if qdrant_stat is not None:
+        with _CACHE_LOCK:
+            _FAST_INDEX_CACHE[(path, signature, qdrant_stat)] = index
+            if len(_FAST_INDEX_CACHE) > 2:
+                del _FAST_INDEX_CACHE[next(iter(_FAST_INDEX_CACHE))]
+    return index
+
+
+def warm_search_index(
+    repo_root: Path | str,
+    *,
+    rag_dir: Path | str | None = None,
+    model_name: str = EMBEDDING_MODEL,
+    embedder: Any | None = None,
+) -> Any:
+    """Load the active search index and run one embedding query."""
+    root = Path(repo_root).resolve()
+    storage = Path(rag_dir).resolve() if rag_dir else root / ".rag"
+    with _index_lock(storage):
+        if embedder is None:
+            embedder = _load_embedder(model_name, storage / "cache")
+        identity = _model_artifact_identity(model_name, embedder)
+        generation_dir, manifest, _ = _validate_current_index(root, storage, model_name, identity)
+        _load_fast_index(generation_dir, manifest)
+        next(iter(embedder.query_embed("warmup")))
+    return embedder
 
 
 def _load_reranker(model_name: str, cache_dir: Path) -> Any:
@@ -880,32 +1208,10 @@ def search_corpus(
             model_artifact_identity,
         )
         query_vector = next(iter(embedder.query_embed(question)))
-        client = QdrantClient(path=str(generation_dir / "qdrant"))
-        try:
-            count = _collection_count(client)
-            if count != manifest.get("passage_count"):
-                raise IndexNotReadyError("the active collection is partial or contains stale points; run index")
-            if count == 0:
-                return []
-            depth = min(candidate_limit, count)
-            dense = client.query_points(
-                collection_name=COLLECTION_NAME,
-                query=[float(value) for value in query_vector],
-                using=DENSE_VECTOR_NAME,
-                limit=depth,
-                with_payload=True,
-            ).points
-            text = client.query_points(
-                collection_name=COLLECTION_NAME,
-                query=models.TextQuery(text=bm25_query),
-                using=TEXT_FIELD,
-                limit=depth,
-                with_payload=True,
-            ).points
-        finally:
-            client.close()
-
-        candidates = _weighted_rrf(dense, text, depth=depth)
+        index = _load_fast_index(generation_dir, manifest)
+        if not index.num_docs:
+            return []
+        candidates = index.search(query_vector, bm25_query, candidate_limit)
         if rerank:
             reranker_name = rerank_model or "BAAI/bge-reranker-v2-m3-int8"
             reranker = _load_reranker(reranker_name, storage / "cache")
@@ -973,4 +1279,5 @@ def search_corpus(
                     "review_uncertainties": corpus.uncertainties_by_doc.get(doc_id, []),
                 }
             )
-        return hits
+        # Keep callers from mutating metadata retained by either process cache.
+        return deepcopy(hits)
