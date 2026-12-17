@@ -732,8 +732,9 @@ def test_chunk_update_rejects_malformed_exempt_fields(pipeline, bad_patch, messa
     with pytest.raises(ValueError, match=message):
         redacting.update_chunks(add=[{"doc_id": "beta", "text": "Clean chunk.", **bad_patch}])
     if "rights_status" in bad_patch or "license_status" in bad_patch:
+        raw = RawDocument("gamma", "local://gamma", "Gamma", "Clean body.", **bad_patch)
         with pytest.raises(ValueError, match=message):
-            redacting.update(documents=[{"doc_id": "beta", **bad_patch}])
+            redacting.update(documents=[raw])
 
 
 def test_manifest_history_is_capped(pipeline):
