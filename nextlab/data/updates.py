@@ -313,7 +313,7 @@ def _has_content(document: Row) -> bool:
     return any(isinstance(value, str) and value.strip() for value in values)
 
 
-def _normalized(pipeline: DataPipeline, source: RawDocument | Mapping[str, Any]) -> tuple[Row, RawDocument, Row]:
+def _normalized(pipeline: DataPipeline, source: RawDocument | Mapping[str, Any]) -> tuple[Row, RawDocument, Row, set[str]]:
     extras = {}
     if isinstance(source, RawDocument):
         raw = source
@@ -330,12 +330,17 @@ def _normalized(pipeline: DataPipeline, source: RawDocument | Mapping[str, Any])
             rights_status=pipeline.config.rights_status, license_status=pipeline.config.license_status,
         ))
         extras = {key: value for key, value in mapping.items() if key not in _RAW_FIELDS}
-    document, redactions = pipeline.redactor.redact({**extras, **pipeline.normalizer.normalize(raw, pipeline.config)})
+    normalized = {**extras, **pipeline.normalizer.normalize(raw, pipeline.config)}
+    document, redactions = pipeline.redactor.redact(normalized)
     _unique_ids([document], "doc_id", "incoming documents")
     if not isinstance(document.get("canonical_url", ""), str):
         raise ValueError("canonical_url must be a string")
     document["content_sha256"] = _content_hash(document)
-    return document, raw, redactions
+    redacted_fields = {
+        key for key in normalized.keys() | document.keys()
+        if key != "content_sha256" and normalized.get(key) != document.get(key)
+    }
+    return document, raw, redactions, redacted_fields
 
 
 def _unchanged(old: Row, new: Row) -> bool:
@@ -381,14 +386,36 @@ def _provenance(
     redactions: Row,
     timestamp: str,
     *,
-    preserve_redactions: bool = False,
+    preserve_content_redactions: bool = False,
+    changed_fields: set[str] | frozenset[str] = frozenset(),
+    redacted_fields: set[str] | frozenset[str] = frozenset(),
 ) -> Row:
     row = deepcopy(previous)
-    merged_redactions = dict(redactions)
-    if preserve_redactions and isinstance(previous.get("redactions"), Mapping):
-        combined: Counter[str] = Counter(previous["redactions"])
-        combined.update(redactions)
-        merged_redactions = dict(combined)
+    if preserve_content_redactions:
+        previous_redactions = previous.get("redactions")
+        total: Counter[str] = Counter(previous_redactions if isinstance(previous_redactions, Mapping) else {})
+        meta: dict[str, dict[str, int]] = {
+            key: dict(value)
+            for key, value in (previous.get("metadata_redactions") or {}).items()
+            if isinstance(value, Mapping)
+        }
+        overwritten = changed_fields | redacted_fields
+        for key in list(meta):
+            if key == "*" or (set(key.split(",")) & overwritten):
+                total.subtract(meta.pop(key))
+        total = +total
+        if redactions:
+            bucket = ",".join(sorted(redacted_fields)) if redacted_fields else "*"
+            meta[bucket] = dict(redactions)
+            total.update(redactions)
+        merged_redactions = dict(total)
+        if meta:
+            row["metadata_redactions"] = meta
+        else:
+            row.pop("metadata_redactions", None)
+    else:
+        merged_redactions = dict(redactions)
+        row.pop("metadata_redactions", None)
     row.update(
         doc_id=document["doc_id"], canonical_url=document.get("canonical_url", ""),
         content_sha256=document["content_sha256"], redactions=merged_redactions, updated_at=timestamp,
@@ -405,6 +432,18 @@ def _provenance(
         if prior_hash != document["content_sha256"]:
             row["previous_content_sha256s"] = [*row.get("previous_content_sha256s", []), prior_hash]
     return row
+
+
+def _propagate_metadata(chunk: Row, metadata_updates: Row) -> Row:
+    updated = {**chunk, **metadata_updates}
+    manual = updated.get("manual_redactions")
+    if isinstance(manual, Mapping) and metadata_updates:
+        remaining = {key: value for key, value in manual.items() if key not in metadata_updates}
+        if remaining:
+            updated["manual_redactions"] = remaining
+        else:
+            updated.pop("manual_redactions", None)
+    return updated
 
 
 def _replace_chunks(
@@ -484,7 +523,7 @@ def update_dataset(
                 metadata_fields = source.keys() - {"doc_id"}
                 use_url = bool(source.get("canonical_url"))
                 source = _inherit_document_fields(source, docs, by_url)
-            document, raw, redactions = _normalized(pipeline, source)
+            document, raw, redactions, redacted_fields = _normalized(pipeline, source)
             doc_id = document["doc_id"]
             url = document.get("canonical_url", "") if use_url else ""
             # Match against the original dataset, independent of the input order.
@@ -502,6 +541,8 @@ def update_dataset(
             old = docs.get(doc_id)
             correction_fields = document
             preserve_chunks = False
+            preserve_content_redactions = False
+            changed_fields: set[str] = set()
             if old is not None:
                 if (
                     document.get("capture_completeness") != "unavailable"
@@ -520,21 +561,34 @@ def update_dataset(
                     _record(summary, "documents", "unchanged", doc_id)
                     continue
                 content_same = _content_hash(old) == document["content_sha256"] and _sections(old) == _sections(document)
-                preserve_chunks = content_same and not needs_rechunk and bool(chunks_by_doc.get(doc_id))
+                preserve_chunks = content_same and not needs_rechunk
+                content_redacted = bool(redacted_fields & {"text", "sections"})
+                preserve_content_redactions = content_same and not content_redacted
+                changed_fields = {
+                    key for key in old.keys() | document.keys()
+                    if key not in ("text", "sections", "content_sha256") and old.get(key) != document.get(key)
+                }
             if "review_correction_ids" in correction_fields:
                 _correction_ids(correction_fields, corrections)
             document["doc_id"] = doc_id
             docs[doc_id] = document
             provenance[doc_id] = _provenance(
-                provenance.get(doc_id, {}), old, document, raw, redactions, timestamp,
-                preserve_redactions=preserve_chunks,
+                provenance.get(doc_id, {}),
+                old,
+                document,
+                raw,
+                redactions,
+                timestamp,
+                preserve_content_redactions=preserve_content_redactions,
+                changed_fields=changed_fields,
+                redacted_fields=redacted_fields - {"text", "sections"},
             )
             if preserve_chunks:
                 metadata_updates = {
                     key: document[key] for key in _INHERITED
                     if key in document and document[key] != old.get(key)
                 }
-                replacements[doc_id] = [{**chunk, **metadata_updates} for chunk in chunks_by_doc[doc_id]]
+                replacements[doc_id] = [_propagate_metadata(chunk, metadata_updates) for chunk in chunks_by_doc[doc_id]]
             else:
                 provenance[doc_id]["chunk_config"] = chunk_config
                 replacements[doc_id] = pipeline.chunker.chunk(document, pipeline.config)
@@ -666,7 +720,7 @@ def update_dataset_chunks(
                 if field in row and not isinstance(row[field], str):
                     raise ValueError(f"{field} must be a string")
             for field in ("rights_status", "license_status"):
-                if field in row and row[field] is not None and not isinstance(row[field], str):
+                if field in row and not isinstance(row[field], str):
                     raise ValueError(f"{field} must be a string")
             for field in ("section_level", "chunk_index"):
                 if field in row and (not isinstance(row[field], int) or isinstance(row[field], bool)):

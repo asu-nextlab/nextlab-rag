@@ -395,7 +395,7 @@ def test_chunk_edits_redact_titles_and_nested_extra_fields(pipeline):
     ({"add": [{"doc_id": "alpha", "text": "New.", "chunk_id": "alpha-000-000"}]}, "Duplicate chunk_id"),
     ({"add": [{"doc_id": "alpha", "text": "New.", "chunk_id": " "}]}, "Missing chunk_id"),
     ({"add": [{"doc_id": "alpha", "text": " "}]}, "non-empty text"),
-    ({"add": [{"doc_id": "alpha", "text": "New.", "rights_status": "", "license_status": None}]}, "Missing rights"),
+    ({"add": [{"doc_id": "alpha", "text": "New.", "rights_status": "", "license_status": ""}]}, "Missing rights"),
     ({"update": [{"chunk_id": "missing", "text": "New."}]}, "Unknown chunk_id"),
     ({"update": [{"chunk_id": "alpha-000-000", "doc_id": "missing"}]}, "unknown doc_id"),
     ({"update": [{"chunk_id": "alpha-000-000", "text": None}]}, "non-empty text"),
@@ -650,42 +650,90 @@ def test_web_update_dry_run_does_not_create_files(pipeline, monkeypatch, collect
 
 def test_metadata_only_update_preserves_manual_chunks_and_redactions(tmp_path):
     raw = tmp_path / "raw"
+    raw_text = "Reach team@example.org for Alpha details."
     write_jsonl(raw / "docs.jsonl", [
-        {"doc_id": "alpha", "title": "Original Title", "text": "Reach team@example.org for Alpha details."},
+        {"doc_id": "alpha", "title": "Original Title", "text": raw_text},
     ])
     output = tmp_path / "dataset"
     pipeline = DataPipeline(DataConfig(input_dir=raw, output_dir=output, redactor="regex_pii", chunk_size=120, chunk_overlap=0))
     initial = pipeline.run()
-    assert initial["redaction_counts"]["email"] >= 1
+    assert initial["redaction_counts"]["email"] == 2
 
     pipeline.update_chunks(
-        update=[{"chunk_id": "alpha-000-000", "text": "Manually curated Alpha text for staff@example.org."}],
-        add=[{"chunk_id": "alpha-manual-001", "doc_id": "alpha", "text": "Extra manual note."}],
+        update=[{
+            "chunk_id": "alpha-000-000",
+            "title": "Curated title for lead@example.org",
+            "text": "Manually curated Alpha text for staff@example.org.",
+        }],
+        add=[{
+            "chunk_id": "alpha-manual-001",
+            "doc_id": "alpha",
+            "title": "Manual note for ops@example.org",
+            "text": "Extra manual note.",
+        }],
     )
-    redactions_before = _manifest(pipeline)["redaction_counts"]["email"]
+    assert _manifest(pipeline)["redaction_counts"]["email"] == 5
 
+    # Replacing a manually redacted title with clean text drops stale manual_redactions.title
+    # while preserving manual text redactions and manual chunks.
     result = pipeline.update(documents=[{"doc_id": "alpha", "title": "Updated Title"}])
     assert result["summary"]["documents_updated"] == 1
     chunks = _rows(pipeline, "chunks", "chunk_id")
     assert set(chunks) == {"alpha-000-000", "alpha-manual-001"}
     assert chunks["alpha-000-000"]["title"] == "Updated Title"
     assert chunks["alpha-000-000"]["text"] == "Manually curated Alpha text for [REDACTED_EMAIL]."
+    assert chunks["alpha-000-000"]["manual_redactions"] == {"text": {"email": 1}}
     assert chunks["alpha-manual-001"]["title"] == "Updated Title"
     assert chunks["alpha-manual-001"]["text"] == "Extra manual note."
-    assert result["redaction_counts"]["email"] == redactions_before
+    assert "manual_redactions" not in chunks["alpha-manual-001"]
+    assert result["redaction_counts"]["email"] == 3
+
+    # Repeated partial metadata edits with PII do not accumulate, and clean edits drop the title count.
+    for title in ("Contact bob@example.org", "Contact carol@example.org"):
+        result = pipeline.update(documents=[{"doc_id": "alpha", "title": title}])
+        assert result["redaction_counts"]["email"] == 4
+    result = pipeline.update(documents=[{"doc_id": "alpha", "title": "Clean Title"}])
+    assert result["redaction_counts"]["email"] == 3
+
+    # Resubmitting identical raw text with successive title changes does not accumulate redactions.
+    for title in ("Title 1", "Title 2", "Title 3"):
+        result = pipeline.update(documents=[{"doc_id": "alpha", "title": title, "text": raw_text}])
+        assert result["redaction_counts"]["email"] == 3
+        assert set(_rows(pipeline, "chunks", "chunk_id")) == {"alpha-000-000", "alpha-manual-001"}
+
+
+def test_metadata_only_update_does_not_resurrect_deleted_chunks(pipeline):
+    alpha_chunks = [cid for cid, row in _rows(pipeline, "chunks", "chunk_id").items() if row["doc_id"] == "alpha"]
+    assert alpha_chunks
+    pipeline.update_chunks(remove=alpha_chunks)
+    assert not [row for row in _rows(pipeline, "chunks", "chunk_id").values() if row["doc_id"] == "alpha"]
+
+    result = pipeline.update(documents=[{"doc_id": "alpha", "title": "Renamed Without Chunks"}])
+    assert result["summary"]["documents_updated"] == 1
+    assert _rows(pipeline, "documents")["alpha"]["title"] == "Renamed Without Chunks"
+    assert not [row for row in _rows(pipeline, "chunks", "chunk_id").values() if row["doc_id"] == "alpha"]
+
+    rechunked = pipeline.update(rechunk_doc_ids=["alpha"])
+    assert rechunked["summary"]["rechunked_doc_ids"] == ["alpha"]
+    assert [row for row in _rows(pipeline, "chunks", "chunk_id").values() if row["doc_id"] == "alpha"]
 
 
 @pytest.mark.parametrize("bad_patch, message", [
     ({"chunk_index": {"contact": "me@example.org"}}, "chunk_index must be an integer"),
     ({"chunk_index": True}, "chunk_index must be an integer"),
     ({"rights_status": ["me@example.org"]}, "rights_status must be a string"),
+    ({"rights_status": None}, "rights_status must be a string"),
     ({"license_status": {"email": "me@example.org"}}, "license_status must be a string"),
+    ({"license_status": None}, "license_status must be a string"),
     ({"manual_redactions": {"text": {"email": 99}}}, "manual_redactions is managed"),
 ])
 def test_chunk_update_rejects_malformed_exempt_fields(pipeline, bad_patch, message):
     redacting = DataPipeline(replace(pipeline.config, redactor="regex_pii"))
     with pytest.raises(ValueError, match=message):
         redacting.update_chunks(add=[{"doc_id": "beta", "text": "Clean chunk.", **bad_patch}])
+    if "rights_status" in bad_patch or "license_status" in bad_patch:
+        with pytest.raises(ValueError, match=message):
+            redacting.update(documents=[{"doc_id": "beta", **bad_patch}])
 
 
 def test_manifest_history_is_capped(pipeline):
