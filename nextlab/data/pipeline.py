@@ -1,13 +1,12 @@
 """Build and verify datasets and reviewed exports."""
 
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from itertools import chain
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, TypeVar
 
-from nextlab.config import ConfigError, read_jsonl, redact_secrets, sha256_file, write_json, write_jsonl
+from nextlab.config import ConfigError, read_jsonl, redact_secrets, sha256_file, write_jsonl
 
 from .adapters import (
     DefaultNormalizer,
@@ -19,7 +18,7 @@ from .adapters import (
     SlidingWindowChunker,
     WebCrawlerCollector,
 )
-from .interfaces import Chunker, DataConfig, DocumentNormalizer, Redactor, SourceCollector
+from .interfaces import Chunker, DataConfig, DocumentNormalizer, RawDocument, Redactor, SourceCollector
 
 COLLECTORS: dict[str, Callable[[], SourceCollector]] = {"local_files": LocalFilesCollector, "web_crawler": WebCrawlerCollector}
 NORMALIZERS: dict[str, Callable[[], DocumentNormalizer]] = {"default": DefaultNormalizer, "passthrough": PassthroughNormalizer}
@@ -66,6 +65,9 @@ def _validate_rows(documents: list[dict], chunks: list[dict], provenance: list[d
         if not isinstance(text, str) or not text.strip():
             raise ValueError(f"Chunk {chunk_id} must have non-empty text")
     for row in chain(documents, chunks):
+        for key in ("rights_status", "license_status"):
+            if key in row and not isinstance(row[key], str):
+                raise ValueError(f"{key} must be a string for {row.get('chunk_id', row['doc_id'])}")
         if not any(isinstance(row.get(key), str) and row[key].strip() for key in ("rights_status", "license_status")):
             raise ValueError(f"Missing rights or license status for {row.get('chunk_id', row['doc_id'])}")
 
@@ -106,12 +108,56 @@ class DataPipeline:
         chunker: Chunker | None = None,
     ) -> None:
         self.config = config
+        self._custom_collector = collector is not None
         self.collector = collector if collector is not None else resolve_component(COLLECTORS, config.collector, "collector")
         self.normalizer = normalizer if normalizer is not None else resolve_component(NORMALIZERS, config.normalizer, "normalizer")
         self.redactor = redactor if redactor is not None else resolve_component(REDACTORS, config.redactor, "redactor")
         self.chunker = chunker if chunker is not None else resolve_component(CHUNKERS, config.chunker, "chunker")
 
+    def update(
+        self,
+        *,
+        documents: Sequence[RawDocument | Mapping[str, Any]] | None = None,
+        collect: bool | None = None,
+        remove_doc_ids: Sequence[str] = (),
+        remove_urls: Sequence[str] = (),
+        rechunk_doc_ids: Sequence[str] = (),
+        rechunk_all: bool = False,
+        force: bool = False,
+        dry_run: bool = False,
+        dataset_version: str | None = None,
+    ) -> dict[str, Any]:
+        from .updates import update_dataset
+
+        return update_dataset(
+            self, documents=documents, collect=collect, remove_doc_ids=remove_doc_ids,
+            remove_urls=remove_urls, rechunk_doc_ids=rechunk_doc_ids, rechunk_all=rechunk_all,
+            force=force, dry_run=dry_run, dataset_version=dataset_version,
+        )
+
+    def update_chunks(
+        self,
+        *,
+        add: Sequence[Mapping[str, Any]] = (),
+        update: Sequence[Mapping[str, Any]] = (),
+        upsert: Sequence[Mapping[str, Any]] = (),
+        remove: Sequence[str] = (),
+        dry_run: bool = False,
+        dataset_version: str | None = None,
+    ) -> dict[str, Any]:
+        from .updates import update_dataset_chunks
+
+        return update_dataset_chunks(
+            self, add=add, update=update, upsert=upsert, remove=remove,
+            dry_run=dry_run, dataset_version=dataset_version,
+        )
+
     def run(self) -> dict[str, Any]:
+        import fcntl
+        import os
+
+        from .updates import _publish, _staging_directory
+
         documents, chunks, provenance = [], [], []
         redaction_counts: Counter[str] = Counter()
         for raw in self.collector.collect(self.config):
@@ -133,47 +179,23 @@ class DataPipeline:
         counts = {"documents": len(documents), "chunks": len(chunks), "provenance": len(provenance)}
         output = Path(self.config.output_dir)
         output.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix=".nextlab-", dir=output) as temporary:
-            staged = Path(temporary)
-            write_jsonl(staged / _DOCUMENTS, documents)
-            write_jsonl(staged / _CHUNKS, chunks)
-            write_jsonl(staged / _PROVENANCE, provenance)
-            return self._publish(staged, output, counts, redaction_counts)
-
-    def _publish(
-        self,
-        staged: Path,
-        output: Path,
-        counts: dict[str, int],
-        redaction_counts: Counter[str],
-    ) -> dict[str, Any]:
-        import fcntl
-        import os
-
-        directory_fd = os.open(output, os.O_RDONLY)
+        manifest = {
+            "dataset_version": self.config.dataset_version,
+            "counts": counts,
+            "redaction_counts": dict(redaction_counts),
+            "config": redact_secrets(self.config),
+        }
+        directory_fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(directory_fd, fcntl.LOCK_EX)
-            ledger = output / _LEDGER
-            if ledger.exists():
-                _unique_ids(read_jsonl(ledger), "correction_id", "correction ledger")
-            else:
-                write_jsonl(ledger, [])
-            hashes = {name: sha256_file(staged / name) for name in (_DOCUMENTS, _CHUNKS, _PROVENANCE)}
-            hashes[_LEDGER] = sha256_file(ledger)
-            manifest = {
-                "dataset_version": self.config.dataset_version,
-                "counts": counts,
-                "redaction_counts": dict(redaction_counts),
-                "file_hashes": hashes,
-                "config": redact_secrets(self.config),
-            }
-            write_json(staged / _MANIFEST, manifest)
-            for name in (_DOCUMENTS, _CHUNKS, _PROVENANCE, _MANIFEST):
-                (staged / name).replace(output / name)
-            verify_dataset(output)
-            return manifest
+            with _staging_directory(output) as staged:
+                write_jsonl(staged / _DOCUMENTS, documents)
+                write_jsonl(staged / _CHUNKS, chunks)
+                write_jsonl(staged / _PROVENANCE, provenance)
+                _publish(staged, output, (_DOCUMENTS, _CHUNKS, _PROVENANCE), manifest, verify=verify_dataset)
         finally:
             os.close(directory_fd)
+        return manifest
 
 
 def run_reviewed_export(

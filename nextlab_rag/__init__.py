@@ -11,7 +11,7 @@ from .chat import (
     build_backend,
     decide_route,
 )
-from .indexing import EMBEDDING_MODEL, index_corpus, search_corpus, split_passages
+from .indexing import EMBEDDING_MODEL, index_corpus, search_corpus, split_passages, update_index
 
 __all__ = [
     "ABSTENTION_TEXT",
@@ -28,5 +28,6 @@ __all__ = [
     "index_corpus",
     "search_corpus",
     "split_passages",
+    "update_index",
     "validate_citations",
 ]

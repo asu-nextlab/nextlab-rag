@@ -6,9 +6,10 @@ import os
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import urlsplit
@@ -108,9 +109,18 @@ class LocalFilesCollector:
             return [{"text": source.read()}]
 
 
+class _UnsavedCrawlPath(PurePosixPath):
+    def mkdir(self, *, parents: bool, exist_ok: bool) -> None:
+        pass
+
+
 class WebCrawlerCollector:
-    def collect(self, config: DataConfig) -> list[RawDocument]:
-        from nextlab_scraper.collector import Collector, CollectorConfig, canonicalize_url, has_sensitive_query
+    def collect(self, config: DataConfig, *, dry_run: bool = False) -> list[RawDocument]:
+        from nextlab_scraper.collector import Collector, CollectorConfig, Fetcher, canonicalize_url, has_sensitive_query
+
+        class UnsavedFetcher(Fetcher):
+            def _write_body(self, body: bytes, url: str, mime: str, kind: str) -> tuple[str, str]:
+                return "", hashlib.sha256(body).hexdigest()
 
         if not config.seed_urls:
             raise ValueError("web_crawler requires at least one seed URL")
@@ -126,26 +136,29 @@ class WebCrawlerCollector:
 
         documents: dict[str, RawDocument] = {}
         remaining = config.max_pages
-        with TemporaryDirectory(prefix="nextlab-crawl-") as temporary:
+        # The scraper creates a run directory on construction and saves HTTP bodies.
+        workspace = nullcontext(_UnsavedCrawlPath(".")) if dry_run else TemporaryDirectory(prefix="nextlab-crawl-")
+        with workspace as temporary:
+            root = temporary if isinstance(temporary, _UnsavedCrawlPath) else Path(temporary)
             for index, (origin, seeds) in enumerate(seeds_by_origin.items()):
                 if remaining <= 0:
                     break
                 crawler = Collector(CollectorConfig(
                     base_url=origin,
-                    output_dir=Path(temporary) / str(index),
+                    output_dir=root / str(index),
                     max_html_pages=remaining,
                     chunk_chars=config.chunk_size,
                     chunk_overlap=config.chunk_overlap,
                 ))
+                if dry_run:
+                    crawler.fetcher = UnsavedFetcher(crawler.config, crawler.run_dir)
                 # Use the page crawl so the adapter only starts from the configured seeds.
                 for seed in seeds:
                     crawler._queue_url(seed, origin, crawler.page_queue, crawler.page_seen, "seed_page")
                 crawler._fetch_robots()
                 crawler._process_pages()
-                crawler._write_normalized()
                 remaining -= crawler.html_count
-                for row in read_jsonl(crawler.run_dir / "normalized" / "documents.jsonl"):
-                    url = row["canonical_url"]
+                for url, row in sorted(crawler.documents.items()):
                     documents.setdefault(url, _raw_record(row, RawDocument(
                         doc_id=_sha256(url)[:16],
                         canonical_url=url,
@@ -191,17 +204,17 @@ def _normalized_document(doc: RawDocument, text: str, sections: list[dict[str, A
 class DefaultNormalizer:
     def normalize(self, doc: RawDocument, config: DataConfig) -> dict[str, Any]:
         source_type = doc.source_type.lower()
-        if source_type in {"html", "htm", "text/html"}:
-            from nextlab_scraper.collector import parse_html_document
-
-            parsed = parse_html_document(doc.text)
-            text, sections = parsed["text"], parsed["sections"]
-        elif doc.sections:
+        if doc.sections:
             sections = [
                 _section(_normalize_text(section["text"]), _normalize_text(section.get("heading", "")), section.get("level", 0))
                 for section in doc.sections
             ]
             text = _normalize_text(doc.text) or "\n\n".join(section["text"] for section in sections).strip()
+        elif source_type in {"html", "htm", "text/html"}:
+            from nextlab_scraper.collector import parse_html_document
+
+            parsed = parse_html_document(doc.text)
+            text, sections = parsed["text"], parsed["sections"]
         else:
             sections = _markdown_sections(doc.text) if source_type in {"markdown", "md", "text/markdown"} else []
             text = "\n\n".join(section["text"] for section in sections if section["text"]) if sections else _normalize_text(doc.text)
@@ -241,11 +254,13 @@ class RegexPiiRedactor:
                 return redact_string(value)
             if isinstance(value, dict):
                 return {k: redact_nested(v) for k, v in value.items()}
-            if isinstance(value, list):
+            if isinstance(value, (list, tuple)):
                 return [redact_nested(item) for item in value]
             return value
 
         redact_fields(result, "text", "title")
+        if isinstance(result.get("text"), str) and "content_sha256" in result:
+            result["content_sha256"] = _sha256(result["text"])
         for section in result.get("sections", []):
             redact_fields(section, "text", "heading")
         if "metadata" in result:
@@ -256,17 +271,18 @@ class RegexPiiRedactor:
 def _make_chunks(
     document: dict[str, Any], split: Callable[[str], Iterable[str]],
 ) -> list[dict[str, Any]]:
-    doc_id = document["doc_id"]
+    doc_id = document.get("doc_id", "")
     fields = ("doc_id", "canonical_url", "title", "source_type", "rights_status", "license_status")
-    metadata = {key: document[key] for key in fields}
+    metadata = {key: document[key] for key in fields if key in document}
+    sections = document.get("sections") or [_section(document.get("text", ""))]
     chunks = []
-    for section_index, section in enumerate(document["sections"]):
-        for chunk_index, text in enumerate(split(section["text"])):
+    for section_index, section in enumerate(sections):
+        for chunk_index, text in enumerate(split(section.get("text", ""))):
             chunks.append({
                 **metadata,
                 "chunk_id": f"{doc_id}-{section_index:03d}-{chunk_index:03d}",
-                "section_heading": section["heading"],
-                "section_level": section["level"],
+                "section_heading": section.get("heading", ""),
+                "section_level": section.get("level", 0),
                 "chunk_index": chunk_index,
                 "text": text,
                 "review_correction_ids": [],

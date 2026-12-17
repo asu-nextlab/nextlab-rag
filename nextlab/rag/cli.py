@@ -10,12 +10,15 @@ from pathlib import Path
 from typing import Any
 
 from nextlab.config import load_config_file, merge_config, parse_bool_env, resolve_backend_layers
-from nextlab_rag.__main__ import _json, _print_answer, _print_search, _run_chat_cli
-from nextlab_rag.chat import VALID_MODES, VALID_RAG_STYLES
-from nextlab_rag.errors import RagError
 
-from .interfaces import BACKEND_NAMES, EMBEDDER_NAMES, PROMPT_STYLES, RERANKER_NAMES, RETRIEVAL_MODES, RagConfig
-from .pipeline import RagPipeline
+# Keep argparse choices available for help before importing the RAG stack.
+BACKEND_NAMES = ("auto", "openai", "hf")
+EMBEDDER_NAMES = ("fastembed", "hashing")
+PROMPT_STYLES = ("qwen", "compact", "json", "natural")
+RERANKER_NAMES = ("none", "cross_encoder", "fastembed")
+RETRIEVAL_MODES = ("hybrid", "dense", "bm25")
+VALID_MODES = ("auto", "rag", "chat")
+VALID_RAG_STYLES = ("natural", "terse")
 
 _ENV_FIELDS = {
     "dataset_dir": "NEXTLAB_DATASET_DIR",
@@ -48,11 +51,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="nextlab rag", description="Build and query a local RAG index")
     subcommands = parser.add_subparsers(dest="command", required=True)
     index = subcommands.add_parser("index", help="build or resume the index")
+    update = subcommands.add_parser("update", help="update the index and reuse existing embeddings")
     search = subcommands.add_parser("search", help="retrieve passages")
     ask = subcommands.add_parser("ask", help="answer a question using retrieved passages")
     chat = subcommands.add_parser("chat", help="start an interactive chat")
     info = subcommands.add_parser("info", help="show the resolved RAG configuration")
-    for command in (index, search, ask, chat, info):
+    for command in (index, update, search, ask, chat, info):
         command.add_argument("--config", type=Path, help="TOML or JSON configuration file")
         for flag in ("--repo-root", "--dataset-dir", "--rag-dir", "--model-path"):
             command.add_argument(flag, type=Path)
@@ -72,6 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--thinking", dest="enable_thinking", action="store_true", default=None)
         command.add_argument("--json", action="store_true", help="write structured JSON")
     index.add_argument("--batch-size", type=int, default=32)
+    update.add_argument("--batch-size", type=int, default=32)
+    update.add_argument("--force-rebuild", action="store_true", help="embed every passage again")
     for command in (search, ask):
         command.add_argument("question", nargs="+", help="question to search for")
     search.add_argument("--text-query", help="override the BM25 query")
@@ -89,6 +95,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "chat" and args.json and args.once is None:
         print("error: --json requires --once", file=sys.stderr)
         return 2
+
+    try:
+        from nextlab_rag.__main__ import _json, _print_answer, _print_search, _run_chat_cli
+        from nextlab_rag.errors import RagError
+
+        from .interfaces import RagConfig
+        from .pipeline import RagPipeline
+    except ImportError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
     try:
         file_data = load_config_file(args.config, section="rag") if args.config else {}
         env_overrides = _read_env_config(file_data)
@@ -109,6 +126,17 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "index":
             manifest = pipeline.build_index(batch_size=args.batch_size)
             print(_json(manifest) if args.json else f"Indexed {manifest['passage_count']} passages in {pipeline.rag_dir}")
+        elif args.command == "update":
+            result = pipeline.update_index(batch_size=args.batch_size, force_rebuild=args.force_rebuild)
+            if args.json:
+                print(_json(result))
+            elif result["changed"]:
+                mode = result["mode"].replace("_", " ")
+                print(f"Updated {result['passage_count']} passages in {pipeline.rag_dir} ({mode}). "
+                      f"Reused {result['reused_passages']}, embedded {result['embedded_passages']}, "
+                      f"removed {result['removed_passages']}.")
+            else:
+                print(f"Index is up to date with {result['passage_count']} passages in {pipeline.rag_dir}")
         elif args.command == "chat":
             assistant = pipeline.create_assistant(mode=args.mode, rag_style=args.rag_style)
             return _run_chat_cli(args, assistant=assistant)

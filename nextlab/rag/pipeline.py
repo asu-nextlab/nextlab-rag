@@ -79,6 +79,14 @@ class RagPipeline:
             model_name=self.effective_embedding_model, embedder=embedder, batch_size=batch_size,
         )
 
+    def update_index(self, batch_size: int = 32, *, force_rebuild: bool = False) -> dict[str, Any]:
+        embedder = self._embedder_instance()
+        return indexing.update_index(
+            self.repo_root, dataset_dir=self.dataset_dir, rag_dir=self.rag_dir,
+            model_name=self.effective_embedding_model, embedder=embedder,
+            batch_size=batch_size, force_rebuild=force_rebuild,
+        )
+
     def warmup(self, warmup_reranker: bool = False) -> None:
         if self._retriever is None:
             embedder = self._embedder_instance()
