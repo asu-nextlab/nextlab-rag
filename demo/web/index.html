@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Next Lab Assistant</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body class="state-empty">
+  <div class="app-shell">
+    <header class="topbar" id="topbar">
+      <div class="topbar-inner">
+        <div class="brand-group">
+          <a href="/" class="brand-wordmark" id="brand-title">Next Lab</a>
+          <span class="brand-model" id="brand-model" aria-label="Active model"></span>
+        </div>
+
+        <nav class="topbar-actions" aria-label="Workspace controls">
+          <button
+            type="button"
+            class="icon-text-btn hidden"
+            id="new-chat-btn"
+            aria-label="Start a new chat"
+          >
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+            <span>New chat</span>
+          </button>
+
+          <div class="settings-anchor">
+            <button
+              type="button"
+              class="icon-btn"
+              id="settings-btn"
+              aria-label="Open assistant settings"
+              aria-haspopup="dialog"
+              aria-expanded="false"
+              aria-controls="settings-popover"
+            >
+              <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="M4 6h8.5M15.5 6H16M4 10h2.5M9.5 10H16M4 14h6.5M13.5 14H16" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                <circle cx="14" cy="6" r="1.75" stroke="currentColor" stroke-width="1.5"/>
+                <circle cx="8" cy="10" r="1.75" stroke="currentColor" stroke-width="1.5"/>
+                <circle cx="12" cy="14" r="1.75" stroke="currentColor" stroke-width="1.5"/>
+              </svg>
+            </button>
+
+            <section
+              class="settings-popover hidden"
+              id="settings-popover"
+              role="dialog"
+              aria-label="Assistant settings"
+            >
+              <div class="settings-header">
+                <h2>Settings</h2>
+              </div>
+
+              <div class="setting-group">
+                <span class="setting-label" id="label-mode">Mode</span>
+                <div class="segmented" id="seg-mode" role="radiogroup" aria-labelledby="label-mode"></div>
+              </div>
+
+              <div class="setting-group">
+                <span class="setting-label" id="label-style">Answer style</span>
+                <div class="segmented" id="seg-style" role="radiogroup" aria-labelledby="label-style"></div>
+              </div>
+
+              <div class="setting-group">
+                <span class="setting-label" id="label-retrieval">Retrieval</span>
+                <div class="segmented" id="seg-retrieval" role="radiogroup" aria-labelledby="label-retrieval"></div>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-row-copy">
+                  <label class="setting-label" for="rerank-toggle">Rerank passages</label>
+                  <span class="setting-help" id="rerank-model-label"></span>
+                </div>
+                <button
+                  type="button"
+                  id="rerank-toggle"
+                  class="switch"
+                  role="switch"
+                  aria-checked="false"
+                >
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+
+              <div class="settings-footer" id="settings-meta"></div>
+            </section>
+          </div>
+        </nav>
+      </div>
+    </header>
+
+    <main class="workspace" id="workspace">
+      <div class="thread-scroll" id="thread-scroll">
+        <div class="thread-column">
+          <section class="welcome-stage" id="welcome-stage" aria-label="Start a conversation">
+            <h1 class="welcome-heading" id="welcome-heading">What would you like to know?</h1>
+            <p class="welcome-copy">Search indexed Next Lab sources with inline citations, or ask a general question.</p>
+          </section>
+
+          <div class="messages" id="messages" aria-live="polite"></div>
+        </div>
+      </div>
+
+      <section class="composer-stage" id="composer-stage" aria-label="Message input">
+        <div class="composer-column">
+          <form class="composer-form" id="composer-form">
+            <label class="sr-only" for="prompt-input">Ask a question</label>
+            <textarea
+              id="prompt-input"
+              class="composer-input"
+              rows="1"
+              placeholder="Ask about Next Lab or anything else"
+              autocomplete="off"
+              autofocus
+            ></textarea>
+
+            <div class="composer-toolbar">
+              <div class="composer-left">
+                <label class="sr-only" for="quick-mode">Routing mode</label>
+                <select id="quick-mode" class="mode-select" aria-label="Routing mode">
+                  <option value="auto">Auto</option>
+                  <option value="rag">Next Lab RAG</option>
+                  <option value="chat">General chat</option>
+                </select>
+                <span class="active-flags" id="active-flags"></span>
+              </div>
+
+              <button
+                type="submit"
+                id="send-btn"
+                class="send-btn"
+                aria-label="Send message"
+                disabled
+              >
+                <svg class="icon-send" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M8 12.75V3.25M8 3.25L4 7.25M8 3.25L12 7.25" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <svg class="icon-stop hidden" width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                  <rect x="2.5" y="2.5" width="9" height="9" rx="1.75" fill="currentColor"/>
+                </svg>
+              </button>
+            </div>
+          </form>
+
+          <section class="suggestions-stage" id="suggestions-stage" aria-label="Prompt suggestions">
+            <div class="suggestions-bar" id="suggestions-bar">
+              <div class="segmented segmented-compact" id="suggestion-tabs" role="tablist" aria-label="Prompt source">
+                <button type="button" class="seg-option active" role="tab" aria-selected="true" data-kind="curated">
+                  Suggestions
+                </button>
+                <button type="button" class="seg-option" role="tab" aria-selected="false" data-kind="eval" id="eval-tab-btn">
+                  Eval questions
+                </button>
+              </div>
+              <button type="button" class="text-action hidden" id="shuffle-btn">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M13 8a5 5 0 0 1-8.54 3.54M3 8a5 5 0 0 1 8.54-3.54M11.5 2.75v2.75H8.75M4.5 13.25V10.5h2.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <span>Shuffle</span>
+              </button>
+            </div>
+
+            <div class="suggestions-grid" id="suggestions-grid"></div>
+          </section>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

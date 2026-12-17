@@ -1,7 +1,7 @@
 # Local assistant guide
 
 The Next Lab assistant answers general questions and searches the local corpus
-for cited answers. Run it in the terminal or open the Gradio demo.
+for cited answers. Run it in the terminal or open the local web demo.
 
 ## Model and index
 
