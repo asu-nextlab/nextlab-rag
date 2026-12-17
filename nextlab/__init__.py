@@ -5,9 +5,11 @@ from importlib import import_module
 from .config import ConfigError
 
 __version__ = "0.2.0"
-__all__ = ["__version__", "ConfigError"]
+__all__ = ["__version__", "ConfigError", "DataPipeline"]
 
-_PIPELINES: dict[str, str] = {}
+_PIPELINES = {
+    "DataPipeline": ".data.pipeline",
+}
 
 
 def __getattr__(name: str):
