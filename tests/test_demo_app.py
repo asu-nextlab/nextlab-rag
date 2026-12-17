@@ -1,8 +1,12 @@
+import http.client
 import json
 import os
+import shutil
+import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -347,3 +351,209 @@ def test_http_server_serves_ui_config_and_sse_stream(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_http_server_enforces_host_origin_content_type_and_framing(tmp_path):
+    class StubBackend:
+        name = "stub"
+
+        def stream(self, messages, **kwargs):
+            yield "ok"
+
+    config = resolve_demo_config([], {})
+    backend = StubBackend()
+    pipeline = RagPipeline(config.rag_config(), backend=backend)
+    server = build_server(
+        pipeline,
+        backend=backend,
+        config=config,
+        question_bank_root=tmp_path,
+        host="127.0.0.1",
+        port=0,
+    )
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def raw_request(raw_bytes: bytes) -> tuple[int, str]:
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(raw_bytes)
+            chunks = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        text = b"".join(chunks).decode("utf-8", errors="replace")
+        status_line = text.splitlines()[0]
+        return int(status_line.split()[1]), text
+
+    try:
+        # DNS rebinding: foreign Host header rejected
+        status, _ = raw_request(
+            b"GET /api/config HTTP/1.1\r\nHost: evil.example:7860\r\nConnection: close\r\n\r\n"
+        )
+        assert status == 403
+
+        # Cross-origin Origin header rejected
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/sessions/reset",
+            body=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Origin": "https://evil.example",
+            },
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 403
+
+        # Same-origin Origin header accepted
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/sessions/reset",
+            body=b"{}",
+            headers={
+                "Content-Type": "application/json",
+                "Origin": f"http://127.0.0.1:{port}",
+            },
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 200
+
+        # Non-JSON Content-Type rejected
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request(
+            "POST",
+            "/api/sessions/reset",
+            body=b"{}",
+            headers={"Content-Type": "text/plain"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 415
+
+        # Transfer-Encoding rejected
+        status, text = raw_request(
+            f"POST /api/sessions/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".encode()
+        )
+        assert status == 501
+        assert "Connection: close" in text
+
+        # Duplicate Content-Length rejected
+        status, text = raw_request(
+            f"POST /api/sessions/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            "Content-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}".encode()
+        )
+        assert status == 400
+        assert "Connection: close" in text
+
+        # Oversized body rejected and closes connection
+        status, text = raw_request(
+            f"POST /api/sessions/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            "Content-Type: application/json\r\nContent-Length: 999999\r\n\r\n{}".encode()
+        )
+        assert status == 413
+        assert "Connection: close" in text
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_active_session_is_pinned_and_cancellation_releases_lock(tmp_path):
+    started_first = threading.Event()
+    release_first = threading.Event()
+    closed_first = threading.Event()
+
+    class BlockingBackend:
+        name = "stub"
+
+        def stream(self, messages, **kwargs):
+            user_text = messages[-1]["content"]
+            if "block" in user_text:
+                started_first.set()
+                try:
+                    yield "part1-streaming-chunk "
+                    release_first.wait(timeout=5)
+                    yield "part2-final"
+                finally:
+                    closed_first.set()
+            else:
+                yield "quick"
+
+    config = resolve_demo_config([], {})
+    backend = BlockingBackend()
+    pipeline = RagPipeline(config.rag_config(), backend=backend)
+    service = build_service(pipeline, backend=backend, config=config, question_bank_root=tmp_path)
+    service._max_sessions = 1
+
+    # Start turn 1 and consume its start + first delta so it stays active
+    stream1 = service.stream_turn("s1", "block please", mode="chat")
+    ev0 = next(stream1)
+    assert ev0 == ("start", {"session_id": "s1"})
+    assert started_first.wait(timeout=5)
+    ev1 = next(stream1)
+    assert ev1[0] == "delta"
+    assert ev1[1]["text"].startswith("part1-streaming")
+
+    # Starting turn 2 while s1 is active must NOT evict s1
+    stream2 = service.stream_turn("s2", "hello", mode="chat")
+    assert next(stream2) == ("start", {"session_id": "s2"})
+    assert service.get_session("s1") is not None
+    assert service.get_session("s2") is not None
+
+    # Cancel turn 1 cleanly; turn 2 must finish without hanging
+    release_first.set()
+    stream1.close()
+    assert closed_first.wait(timeout=5)
+
+    rest2 = list(stream2)
+    assert rest2[-1][0] == "done"
+    assert rest2[-1][1]["text"] == "quick"
+
+    # Wait briefly for worker finally blocks to unpin and evict idle oldest session
+    deadline = time.monotonic() + 2.0
+    while len(service._sessions) > 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert len(service._sessions) == 1
+
+
+def test_frontend_markdown_parser_handles_partial_headings_and_query_links():
+    if shutil.which("node") is None:
+        pytest.skip("node not installed")
+
+    script = r"""
+const fs = require("node:fs");
+const src = fs.readFileSync("demo/web/app.js", "utf8");
+const start = src.indexOf("function escapeHtml(");
+const end = src.indexOf("function setLayoutMode(");
+const fn = new Function(src.slice(start, end) + "\nreturn { renderMarkdown };");
+const { renderMarkdown } = fn();
+
+// Previously caused an infinite loop on streamed partial headings or empty bullets
+for (const sample of ["## ", "### ", "- ", "1. ", "## \nnext line"]) {
+  renderMarkdown(sample, { enableCitations: true });
+}
+
+// Link query parameters must be escaped once, not twice
+const html = renderMarkdown("See [docs](https://example.com/search?a=1&b=2) [S1].", { enableCitations: true });
+if (!html.includes('href="https://example.com/search?a=1&amp;b=2"')) {
+  throw new Error("Bad link href: " + html);
+}
+if (html.includes("&amp;amp;")) {
+  throw new Error("Double-escaped ampersand: " + html);
+}
+if (!html.includes('data-cite="S1"')) {
+  throw new Error("Missing citation button: " + html);
+}
+"""
+    subprocess.run(["node", "-e", script], cwd=REPO, check=True, timeout=10)

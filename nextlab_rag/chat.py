@@ -1223,6 +1223,16 @@ class LocalHFChatBackend:
         streamer = transformers.TextIteratorStreamer(
             self.tokenizer, skip_prompt=True, skip_special_tokens=True
         )
+        stop_event = threading.Event()
+        if hasattr(transformers, "StoppingCriteria") and hasattr(transformers, "StoppingCriteriaList"):
+            class _CancelCriteria(transformers.StoppingCriteria):
+                def __call__(self, input_ids: Any, scores: Any, **extra: Any) -> bool:
+                    return stop_event.is_set()
+
+            existing = list(kwargs.get("stopping_criteria") or [])
+            existing.append(_CancelCriteria())
+            kwargs["stopping_criteria"] = transformers.StoppingCriteriaList(existing)
+
         errors: list[BaseException] = []
 
         def run() -> None:
@@ -1244,9 +1254,13 @@ class LocalHFChatBackend:
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
-        for piece in streamer:
-            if piece:
-                yield piece
+        try:
+            for piece in streamer:
+                if piece:
+                    yield piece
+        finally:
+            stop_event.set()
+            thread.join()
         if errors:
             raise RagError(f"local model generation failed: {errors[0]}") from errors[0]
 

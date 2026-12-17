@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import queue
 import random
 import sys
 import threading
@@ -52,6 +53,11 @@ BANK_PATHS: dict[str, tuple[str, str]] = {
     "Dev questions (v3)": ("eval/questions.v3.jsonl", "dev"),
     "Fresh evaluation (v3)": ("eval/fresh.v3.jsonl", "fresh"),
 }
+
+_STREAM_QUEUE_SIZE = 256
+_QUEUE_PUT_TIMEOUT = 1.0
+_QUEUE_STALL_LIMIT = 5.0
+_END_OF_STREAM = object()
 
 
 def load_question_banks(root: Path = REPO) -> dict[str, list[str]]:
@@ -170,6 +176,7 @@ class DemoService:
         self.question_banks = load_question_banks(question_bank_root)
         self._max_sessions = max(1, int(max_sessions))
         self._sessions: OrderedDict[str, NextLabAssistant] = OrderedDict()
+        self._active_sessions: dict[str, int] = {}
         self._sessions_lock = threading.Lock()
         self._generation_lock = threading.Lock()
 
@@ -205,7 +212,19 @@ class DemoService:
             return sample_eval_questions(self.question_banks, count=bounded)
         raise ValueError("kind must be 'curated' or 'eval'")
 
-    def _get_or_create_session(
+    def _evict_idle_sessions_locked(self) -> None:
+        if len(self._sessions) <= self._max_sessions:
+            return
+        idle_keys = [
+            key for key in self._sessions
+            if self._active_sessions.get(key, 0) == 0
+        ]
+        for key in idle_keys:
+            if len(self._sessions) <= self._max_sessions:
+                break
+            self._sessions.pop(key, None)
+
+    def _acquire_session(
         self,
         session_id: str | None,
         *,
@@ -218,18 +237,27 @@ class DemoService:
             sid = uuid.uuid4().hex
         with self._sessions_lock:
             assistant = self._sessions.get(sid)
-            if assistant is not None:
+            if assistant is None:
+                assistant = self.pipeline.create_assistant(
+                    mode=mode,
+                    rag_style=rag_style,
+                    rerank=rerank,
+                )
+                self._sessions[sid] = assistant
+            else:
                 self._sessions.move_to_end(sid)
-                return sid, assistant
-            assistant = self.pipeline.create_assistant(
-                mode=mode,
-                rag_style=rag_style,
-                rerank=rerank,
-            )
-            self._sessions[sid] = assistant
-            while len(self._sessions) > self._max_sessions:
-                self._sessions.popitem(last=False)
+            self._active_sessions[sid] = self._active_sessions.get(sid, 0) + 1
+            self._evict_idle_sessions_locked()
             return sid, assistant
+
+    def _release_session(self, session_id: str) -> None:
+        with self._sessions_lock:
+            remaining = self._active_sessions.get(session_id, 0) - 1
+            if remaining <= 0:
+                self._active_sessions.pop(session_id, None)
+            else:
+                self._active_sessions[session_id] = remaining
+            self._evict_idle_sessions_locked()
 
     def get_session(self, session_id: str) -> NextLabAssistant | None:
         with self._sessions_lock:
@@ -242,6 +270,32 @@ class DemoService:
             with self._sessions_lock:
                 removed = self._sessions.pop(sid, None) is not None
         return {"reset": True, "cleared_existing": removed}
+
+    @staticmethod
+    def _enqueue(
+        out_queue: queue.Queue[Any],
+        item: Any,
+        cancel_event: threading.Event,
+    ) -> bool:
+        waited = 0.0
+        while not cancel_event.is_set():
+            try:
+                out_queue.put(item, timeout=_QUEUE_PUT_TIMEOUT)
+                return True
+            except queue.Full:
+                waited += _QUEUE_PUT_TIMEOUT
+                if waited >= _QUEUE_STALL_LIMIT:
+                    cancel_event.set()
+                    return False
+        return False
+
+    @staticmethod
+    def _drain_queue(out_queue: queue.Queue[Any]) -> None:
+        while True:
+            try:
+                out_queue.get_nowait()
+            except queue.Empty:
+                return
 
     def stream_turn(
         self,
@@ -265,51 +319,102 @@ class DemoService:
             raise ValueError(f"retrieval_mode must be one of {', '.join(RETRIEVAL_MODES)}")
         use_rerank = self.default_rerank if rerank is None else bool(rerank)
 
-        sid, assistant = self._get_or_create_session(
+        sid, assistant = self._acquire_session(
             session_id,
             mode=mode,
             rag_style=rag_style,
             rerank=use_rerank,
         )
-        yield "start", {"session_id": sid}
+        out_queue: queue.Queue[Any] = queue.Queue(maxsize=_STREAM_QUEUE_SIZE)
+        cancel_event = threading.Event()
 
-        with self._generation_lock:
-            assistant.retrieval_mode = active_retrieval
-            response: ChatResponse | None = None
-            streamed_parts: list[str] = []
+        def produce() -> None:
             try:
-                for delta, candidate in assistant.stream_turn(
-                    text,
-                    mode=mode,
-                    rag_style=rag_style,
-                    rerank=use_rerank,
-                ):
-                    if delta:
-                        streamed_parts.append(delta)
-                        yield "delta", {"text": delta}
-                    if candidate is not None:
-                        response = candidate
-            except Exception as exc:
-                print(f"Demo turn failed: {exc}", file=sys.stderr, flush=True)
-                yield "error", {
-                    "message": "The assistant could not answer. Check the demo log for details.",
-                }
-                return
+                with self._generation_lock:
+                    if cancel_event.is_set():
+                        return
+                    assistant.retrieval_mode = active_retrieval
+                    response: ChatResponse | None = None
+                    streamed_parts: list[str] = []
+                    assistant_stream = assistant.stream_turn(
+                        text,
+                        mode=mode,
+                        rag_style=rag_style,
+                        rerank=use_rerank,
+                    )
+                    try:
+                        for delta, candidate in assistant_stream:
+                            if cancel_event.is_set():
+                                break
+                            if delta:
+                                streamed_parts.append(delta)
+                                if not self._enqueue(out_queue, ("delta", {"text": delta}), cancel_event):
+                                    break
+                            if candidate is not None:
+                                response = candidate
+                    except Exception as exc:
+                        print(f"Demo turn failed: {exc}", file=sys.stderr, flush=True)
+                        self._enqueue(
+                            out_queue,
+                            (
+                                "error",
+                                {"message": "The assistant could not answer. Check the demo log for details."},
+                            ),
+                            cancel_event,
+                        )
+                        return
+                    finally:
+                        close_stream = getattr(assistant_stream, "close", None)
+                        if callable(close_stream):
+                            try:
+                                close_stream()
+                            except Exception:
+                                pass
 
-        if response is not None:
-            payload = serialize_response(response, mode)
-            payload["session_id"] = sid
-            yield "done", payload
-            return
+                if cancel_event.is_set():
+                    return
 
-        yield "done", {
-            "session_id": sid,
-            "text": "".join(streamed_parts) or "I could not produce an answer for that turn.",
-            "route": "chat",
-            "mode": mode,
-            "abstained": False,
-            "cited_ids": [],
-            "sources": [],
-            "elapsed_seconds": 0.0,
-            "backend_name": self.backend_label,
-        }
+                if response is not None:
+                    payload = serialize_response(response, mode)
+                    payload["session_id"] = sid
+                    self._enqueue(out_queue, ("done", payload), cancel_event)
+                    return
+
+                self._enqueue(
+                    out_queue,
+                    (
+                        "done",
+                        {
+                            "session_id": sid,
+                            "text": "".join(streamed_parts) or "I could not produce an answer for that turn.",
+                            "route": "chat",
+                            "mode": mode,
+                            "abstained": False,
+                            "cited_ids": [],
+                            "sources": [],
+                            "elapsed_seconds": 0.0,
+                            "backend_name": self.backend_label,
+                        },
+                    ),
+                    cancel_event,
+                )
+            finally:
+                self._release_session(sid)
+                try:
+                    out_queue.put_nowait(_END_OF_STREAM)
+                except queue.Full:
+                    pass
+
+        worker = threading.Thread(target=produce, daemon=True)
+        worker.start()
+
+        try:
+            yield "start", {"session_id": sid}
+            while True:
+                item = out_queue.get()
+                if item is _END_OF_STREAM:
+                    break
+                yield item
+        finally:
+            cancel_event.set()
+            self._drain_queue(out_queue)

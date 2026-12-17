@@ -71,25 +71,29 @@ function safeUrl(raw) {
 
 function formatInline(text, enableCitations) {
   const placeholders = [];
-  let escaped = escapeHtml(text);
+  const raw = String(text || "");
 
-  // Preserve inline code first so formatting inside code stays literal.
-  escaped = escaped.replace(/`([^`\n]+)`/g, (_, code) => {
-    const token = `\u0000CODE${placeholders.length}\u0000`;
-    placeholders.push(`<code>${code}</code>`);
+  // Extract inline code and Markdown links from raw text first so URLs are never double-escaped.
+  let tokenized = raw.replace(/`([^`\n]+)`/g, (_, code) => {
+    const token = `\u0000TOKEN${placeholders.length}\u0000`;
+    placeholders.push(`<code>${escapeHtml(code)}</code>`);
     return token;
   });
 
-  // Markdown links [label](https://...)
-  escaped = escaped.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
+  tokenized = tokenized.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) => {
     const clean = safeUrl(url);
-    if (!clean) return label;
-    const token = `\u0000LINK${placeholders.length}\u0000`;
-    placeholders.push(
-      `<a href="${escapeHtml(clean)}" target="_blank" rel="noopener noreferrer">${label}</a>`
-    );
+    const token = `\u0000TOKEN${placeholders.length}\u0000`;
+    if (!clean) {
+      placeholders.push(escapeHtml(label));
+    } else {
+      placeholders.push(
+        `<a href="${escapeHtml(clean)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label)}</a>`
+      );
+    }
     return token;
   });
+
+  let escaped = escapeHtml(tokenized);
 
   // Bold and italic
   escaped = escaped.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
@@ -103,11 +107,14 @@ function formatInline(text, enableCitations) {
 
   for (let i = 0; i < placeholders.length; i += 1) {
     const htmlChunk = placeholders[i];
-    escaped = escaped.replace(`\u0000CODE${i}\u0000`, () => htmlChunk);
-    escaped = escaped.replace(`\u0000LINK${i}\u0000`, () => htmlChunk);
+    escaped = escaped.replace(`\u0000TOKEN${i}\u0000`, () => htmlChunk);
   }
   return escaped;
 }
+
+const HEADING_RE = /^#{1,4}\s+(.*)$/;
+const BULLET_RE = /^\s*[-*]\s+(.*)$/;
+const ORDERED_RE = /^\s*\d+\.\s+(.*)$/;
 
 function renderMarkdown(markdown, { enableCitations = false } = {}) {
   const normalized = String(markdown || "").replace(/\r\n?/g, "\n");
@@ -146,34 +153,43 @@ function renderMarkdown(markdown, { enableCitations = false } = {}) {
         continue;
       }
 
-      const headingMatch = line.match(/^#{1,4}\s+(.+)$/);
+      const headingMatch = line.match(HEADING_RE);
       if (headingMatch) {
-        htmlParts.push(`<h3>${formatInline(headingMatch[1].trim(), enableCitations)}</h3>`);
+        const headingText = headingMatch[1].trim();
+        if (headingText) {
+          htmlParts.push(`<h3>${formatInline(headingText, enableCitations)}</h3>`);
+        }
         i += 1;
         continue;
       }
 
-      if (/^\s*[-*]\s+/.test(line)) {
+      if (BULLET_RE.test(line)) {
         const items = [];
-        while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-          items.push(
-            `<li>${formatInline(lines[i].replace(/^\s*[-*]\s+/, ""), enableCitations)}</li>`
-          );
+        while (i < lines.length && BULLET_RE.test(lines[i])) {
+          const itemText = lines[i].match(BULLET_RE)[1].trim();
+          if (itemText) {
+            items.push(`<li>${formatInline(itemText, enableCitations)}</li>`);
+          }
           i += 1;
         }
-        htmlParts.push(`<ul>${items.join("")}</ul>`);
+        if (items.length > 0) {
+          htmlParts.push(`<ul>${items.join("")}</ul>`);
+        }
         continue;
       }
 
-      if (/^\s*\d+\.\s+/.test(line)) {
+      if (ORDERED_RE.test(line)) {
         const items = [];
-        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-          items.push(
-            `<li>${formatInline(lines[i].replace(/^\s*\d+\.\s+/, ""), enableCitations)}</li>`
-          );
+        while (i < lines.length && ORDERED_RE.test(lines[i])) {
+          const itemText = lines[i].match(ORDERED_RE)[1].trim();
+          if (itemText) {
+            items.push(`<li>${formatInline(itemText, enableCitations)}</li>`);
+          }
           i += 1;
         }
-        htmlParts.push(`<ol>${items.join("")}</ol>`);
+        if (items.length > 0) {
+          htmlParts.push(`<ol>${items.join("")}</ol>`);
+        }
         continue;
       }
 
@@ -181,14 +197,18 @@ function renderMarkdown(markdown, { enableCitations = false } = {}) {
       while (
         i < lines.length &&
         lines[i].trim() &&
-        !/^#{1,4}\s+/.test(lines[i]) &&
-        !/^\s*[-*]\s+/.test(lines[i]) &&
-        !/^\s*\d+\.\s+/.test(lines[i])
+        !HEADING_RE.test(lines[i]) &&
+        !BULLET_RE.test(lines[i]) &&
+        !ORDERED_RE.test(lines[i])
       ) {
         paraLines.push(lines[i]);
         i += 1;
       }
-      htmlParts.push(`<p>${formatInline(paraLines.join(" "), enableCitations)}</p>`);
+      if (paraLines.length > 0) {
+        htmlParts.push(`<p>${formatInline(paraLines.join(" "), enableCitations)}</p>`);
+      } else {
+        i += 1;
+      }
     }
   }
 
@@ -236,46 +256,72 @@ function updateActiveFlags() {
   els.activeFlags.textContent = flags.join(" · ");
 }
 
-function renderSegmented(container, options, currentValue, onChange) {
+function buildSegmented(container, options, onChange) {
   container.innerHTML = "";
+  const buttons = [];
   for (const option of options) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "seg-option";
     button.setAttribute("role", "radio");
-    const active = option.value === currentValue;
-    button.setAttribute("aria-checked", String(active));
-    if (active) button.classList.add("active");
+    button.dataset.value = option.value;
     button.textContent = option.label;
     button.addEventListener("click", () => {
       onChange(option.value);
       syncSettingsUI();
     });
+    button.addEventListener("keydown", (event) => {
+      const idx = buttons.indexOf(button);
+      let nextIdx = null;
+      if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+        nextIdx = (idx + 1) % buttons.length;
+      } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+        nextIdx = (idx - 1 + buttons.length) % buttons.length;
+      } else if (event.key === "Home") {
+        nextIdx = 0;
+      } else if (event.key === "End") {
+        nextIdx = buttons.length - 1;
+      }
+      if (nextIdx !== null) {
+        event.preventDefault();
+        const target = buttons[nextIdx];
+        onChange(target.dataset.value);
+        syncSettingsUI();
+        target.focus();
+      }
+    });
+    buttons.push(button);
     container.appendChild(button);
   }
 }
 
-function syncSettingsUI() {
+function updateSegmented(container, currentValue) {
+  for (const button of container.querySelectorAll("[role='radio']")) {
+    const active = button.dataset.value === currentValue;
+    button.setAttribute("aria-checked", String(active));
+    button.classList.toggle("active", active);
+    button.tabIndex = active ? 0 : -1;
+  }
+}
+
+function initSettingsControls() {
   if (!state.config) return;
-  renderSegmented(els.segMode, state.config.options.modes, state.settings.mode, (value) => {
+  buildSegmented(els.segMode, state.config.options.modes, (value) => {
     state.settings.mode = value;
   });
-  renderSegmented(
-    els.segStyle,
-    state.config.options.rag_styles,
-    state.settings.rag_style,
-    (value) => {
-      state.settings.rag_style = value;
-    }
-  );
-  renderSegmented(
-    els.segRetrieval,
-    state.config.options.retrieval_modes,
-    state.settings.retrieval_mode,
-    (value) => {
-      state.settings.retrieval_mode = value;
-    }
-  );
+  buildSegmented(els.segStyle, state.config.options.rag_styles, (value) => {
+    state.settings.rag_style = value;
+  });
+  buildSegmented(els.segRetrieval, state.config.options.retrieval_modes, (value) => {
+    state.settings.retrieval_mode = value;
+  });
+}
+
+function syncSettingsUI() {
+  if (!state.config) return;
+  updateSegmented(els.segMode, state.settings.mode);
+  updateSegmented(els.segStyle, state.settings.rag_style);
+  updateSegmented(els.segRetrieval, state.settings.retrieval_mode);
   els.quickMode.value = state.settings.mode;
   els.rerankToggle.setAttribute("aria-checked", String(Boolean(state.settings.rerank)));
   updateActiveFlags();
@@ -551,7 +597,7 @@ async function consumeSSE(response, handlers) {
     try {
       parsed = JSON.parse(dataLines.join("\n"));
     } catch {
-      return;
+      throw new Error("Received malformed stream data from the demo server.");
     }
     handlers[eventName]?.(parsed);
   };
@@ -674,7 +720,28 @@ async function sendPrompt(rawText) {
   }
 
   if (errorMessage) {
-    body.innerHTML = `<p class="turn-error">${escapeHtml(errorMessage)}</p>`;
+    if (streamedText) {
+      body.innerHTML =
+        renderMarkdown(streamedText, { enableCitations: false }) +
+        `<p class="turn-error">${escapeHtml(errorMessage)}</p>`;
+      wireCodeCopyButtons(body);
+    } else {
+      body.innerHTML = `<p class="turn-error">${escapeHtml(errorMessage)}</p>`;
+    }
+    scrollToBottom(false);
+    return;
+  }
+
+  if (!completedPayload) {
+    const interruptedNote = "The response stream ended unexpectedly before finishing.";
+    if (streamedText) {
+      body.innerHTML =
+        renderMarkdown(streamedText, { enableCitations: false }) +
+        `<p class="turn-error">${interruptedNote}</p>`;
+      wireCodeCopyButtons(body);
+    } else {
+      body.innerHTML = `<p class="turn-error">${interruptedNote}</p>`;
+    }
     scrollToBottom(false);
     return;
   }
@@ -749,6 +816,7 @@ async function bootstrap() {
     els.rerankModelLabel.textContent = cfg.rerank_model || "";
     els.settingsMeta.textContent = `${cfg.backend} · ${cfg.rag_dir}`;
 
+    initSettingsControls();
     syncSettingsUI();
     renderSuggestions();
   } catch {
