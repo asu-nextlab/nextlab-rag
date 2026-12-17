@@ -66,7 +66,8 @@ writing.
 ```bash
 nextlab data update --dataset-dir captures/nextlab-example/dataset --input-dir new-raw --dry-run
 nextlab data update --dataset-dir captures/nextlab-example/dataset --input-dir new-raw
-nextlab data chunks add --dataset-dir captures/nextlab-example/dataset --doc-id <doc_id> --text "Additional note."
+DOC_ID=$(python3 -c 'import json; print(json.loads(open("captures/nextlab-example/dataset/documents.jsonl").readline())["doc_id"])')
+nextlab data chunks add --dataset-dir captures/nextlab-example/dataset --doc-id "$DOC_ID" --text "Additional note."
 nextlab data verify --dataset-dir captures/nextlab-example/dataset
 ```
 

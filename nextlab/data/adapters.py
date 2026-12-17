@@ -204,17 +204,17 @@ def _normalized_document(doc: RawDocument, text: str, sections: list[dict[str, A
 class DefaultNormalizer:
     def normalize(self, doc: RawDocument, config: DataConfig) -> dict[str, Any]:
         source_type = doc.source_type.lower()
-        if source_type in {"html", "htm", "text/html"}:
-            from nextlab_scraper.collector import parse_html_document
-
-            parsed = parse_html_document(doc.text)
-            text, sections = parsed["text"], parsed["sections"]
-        elif doc.sections:
+        if doc.sections:
             sections = [
                 _section(_normalize_text(section["text"]), _normalize_text(section.get("heading", "")), section.get("level", 0))
                 for section in doc.sections
             ]
             text = _normalize_text(doc.text) or "\n\n".join(section["text"] for section in sections).strip()
+        elif source_type in {"html", "htm", "text/html"}:
+            from nextlab_scraper.collector import parse_html_document
+
+            parsed = parse_html_document(doc.text)
+            text, sections = parsed["text"], parsed["sections"]
         else:
             sections = _markdown_sections(doc.text) if source_type in {"markdown", "md", "text/markdown"} else []
             text = "\n\n".join(section["text"] for section in sections if section["text"]) if sections else _normalize_text(doc.text)
@@ -254,7 +254,7 @@ class RegexPiiRedactor:
                 return redact_string(value)
             if isinstance(value, dict):
                 return {k: redact_nested(v) for k, v in value.items()}
-            if isinstance(value, list):
+            if isinstance(value, (list, tuple)):
                 return [redact_nested(item) for item in value]
             return value
 

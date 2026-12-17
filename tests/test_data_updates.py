@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -81,6 +82,9 @@ def test_add_keeps_existing_rows_and_version(pipeline):
     assert doc_file.read_bytes().startswith(original_line.encode())
     assert S_IMODE(doc_file.stat().st_mode) == 0o640
     assert _rows(pipeline, "documents")[new_id]["rights_status"] == pipeline.config.rights_status
+    assert _rows(pipeline, "provenance")[new_id]["chunk_config"] == {
+        "chunker": "paragraph", "chunk_size": 80, "chunk_overlap": 0,
+    }
     assert _manifest(pipeline)["file_hashes"] == verify_dataset(output)["file_hashes"]
 
 
@@ -116,6 +120,55 @@ def test_document_update_by_id_removes_old_chunks(pipeline):
     assert _rows(pipeline, "provenance")["alpha"]["previous_content_sha256s"] == [
         hashlib.sha256(b"A" * 215).hexdigest(),
     ]
+
+
+@pytest.mark.parametrize("identity", [{"doc_id": "alpha"}, {"canonical_url": "local://alpha"}])
+def test_metadata_only_update_preserves_content(pipeline, identity):
+    before = _rows(pipeline, "documents")["alpha"]
+    chunks = _rows(pipeline, "chunks", "chunk_id")
+    result = pipeline.update(documents=[{**identity, "title": "New title"}])
+    assert result["summary"]["updated_doc_ids"] == ["alpha"]
+    after = _rows(pipeline, "documents")["alpha"]
+    assert after == {**before, "title": "New title"}
+    assert _rows(pipeline, "chunks", "chunk_id") == {
+        chunk_id: {**row, "title": "New title"} if row["doc_id"] == "alpha" else row
+        for chunk_id, row in chunks.items()
+    }
+
+
+@pytest.mark.parametrize("document", [
+    {"doc_id": "alpha", "text": ""},
+    {"canonical_url": "local://alpha", "sections": []},
+    RawDocument("alpha", "local://alpha", "Alpha", "  \n"),
+])
+def test_update_rejects_empty_replacement(pipeline, document):
+    before = _snapshot(pipeline.config.output_dir)
+    with pytest.raises(ValueError, match="Cannot replace document alpha with empty content"):
+        pipeline.update(documents=[document])
+    assert _snapshot(pipeline.config.output_dir) == before
+
+
+def test_update_allows_unavailable_capture(pipeline):
+    result = pipeline.update(documents=[{"doc_id": "alpha", "text": "", "capture_completeness": "unavailable"}])
+    assert result["summary"]["chunks_removed"] == 3
+    assert _rows(pipeline, "documents")["alpha"]["capture_completeness"] == "unavailable"
+
+
+def test_legacy_html_sections_are_unchanged_on_resubmission(legacy):
+    output = legacy.config.output_dir
+    document = _rows(legacy, "documents")["legacy"]
+    document.update(source_type="html", sections=[{"heading": "Reviewed", "level": 2, "text": "Reviewed text."}])
+    write_jsonl(output / "documents.jsonl", [document])
+    before = _snapshot(output)
+    assert legacy.update(documents=[document])["summary"]["documents_unchanged"] == 1
+    assert _snapshot(output) == before
+
+    legacy.update(documents=[{"canonical_url": document["canonical_url"], "title": "New title"}])
+    chunk, = _rows(legacy, "chunks", "chunk_id").values()
+    assert chunk["section_heading"] == "Reviewed"
+    assert chunk["section_level"] == 2
+    assert chunk["text"] == "Reviewed text."
+    assert _rows(legacy, "documents")["legacy"]["sections"] == document["sections"]
 
 
 def test_document_update_by_url_preserves_provenance_and_corrections(legacy):
@@ -165,6 +218,29 @@ def test_document_noop_force_and_new_chunking(pipeline):
     assert result["summary"]["updated_doc_ids"] == ["alpha"]
     assert result["summary"]["added_chunk_ids"] == ["alpha-000-003"]
     assert _rows(pipeline, "documents")["alpha"]["title"] == "Alpha"
+
+
+def test_partial_rechunk_retains_global_config_until_all_documents_match(tmp_path):
+    original_config = {"chunker": "paragraph", "chunk_size": 80, "chunk_overlap": 0}
+    new_config = {**original_config, "chunk_size": 50}
+    alpha = {"doc_id": "alpha", "text": "A" * 215}
+    beta = {"doc_id": "beta", "text": "B" * 130}
+    raw = tmp_path / "raw"
+    write_jsonl(raw / "documents.jsonl", [alpha, beta])
+    pipeline = DataPipeline(DataConfig(input_dir=raw, output_dir=tmp_path / "output", **original_config))
+    pipeline.run()
+
+    reconfigured = DataPipeline(replace(pipeline.config, input_dir=None, chunk_size=50))
+    assert reconfigured.update(rechunk_doc_ids=["alpha"])["summary"]["rechunked_doc_ids"] == ["alpha"]
+    assert _rows(pipeline, "provenance")["alpha"]["chunk_config"] == new_config
+    assert {key: _manifest(pipeline)["config"][key] for key in original_config} == original_config
+    assert reconfigured.update(documents=[alpha])["changed"] is False
+
+    result = reconfigured.update(documents=[beta])
+    assert result["summary"]["updated_doc_ids"] == ["beta"]
+    assert result["summary"]["added_chunk_ids"] == ["beta-000-002"]
+    assert _rows(pipeline, "provenance")["beta"]["chunk_config"] == new_config
+    assert {key: _manifest(pipeline)["config"][key] for key in new_config} == new_config
 
 
 def test_redacted_document_retains_correct_content_hash(pipeline):
@@ -283,6 +359,33 @@ def test_chunk_update_reparent_upsert_remove_and_redact(legacy):
     assert verify_dataset(output)["chunks"] == 2
 
 
+@pytest.mark.parametrize(("field", "value"), [
+    ("section_heading", ["me@example.org"]), ("section_level", True), ("section_level", "2"),
+    ("title", ["me@example.org"]), ("canonical_url", {}), ("source_type", None),
+])
+def test_chunk_edits_reject_invalid_metadata_types(pipeline, field, value):
+    redacting = DataPipeline(replace(pipeline.config, redactor="regex_pii"))
+    before = _snapshot(pipeline.config.output_dir)
+    with pytest.raises(ValueError, match=field):
+        redacting.update_chunks(update=[{"chunk_id": "alpha-000-000", field: value}])
+    assert _snapshot(pipeline.config.output_dir) == before
+
+
+def test_chunk_edits_redact_titles_and_nested_extra_fields(pipeline):
+    redacting = DataPipeline(replace(pipeline.config, redactor="regex_pii"))
+    patch = {
+        "chunk_id": "alpha-000-000", "title": "Contact me@example.org",
+        "extra": {"contacts": ["me@example.org", {"secondary": "you@example.org"}]},
+        "notes": ("us@example.org",),
+    }
+    assert redacting.update_chunks(update=[patch])["redaction_counts"] == {"email": 4}
+    row = _rows(pipeline, "chunks", "chunk_id")[patch["chunk_id"]]
+    assert row["title"] == "Contact [REDACTED_EMAIL]"
+    assert row["extra"] == {"contacts": ["[REDACTED_EMAIL]", {"secondary": "[REDACTED_EMAIL]"}]}
+    assert row["notes"] == ["[REDACTED_EMAIL]"]
+    assert redacting.update_chunks(update=[patch])["changed"] is False
+
+
 @pytest.mark.parametrize(("edits", "message"), [
     ({"add": [{"doc_id": "missing", "text": "New."}]}, "unknown doc_id"),
     ({"add": [{"doc_id": "alpha", "text": "New.", "chunk_id": "alpha-000-000"}]}, "Duplicate chunk_id"),
@@ -304,7 +407,7 @@ def test_invalid_chunk_edits(pipeline, edits, message):
     assert _snapshot(pipeline.config.output_dir) == before
 
 
-@pytest.mark.parametrize("failure", ["stage-validation", "replace", "output-validation"])
+@pytest.mark.parametrize("failure", ["stage-validation", "replace", "after-replace", "output-validation"])
 def test_rollback_preserves_files_and_mtimes(pipeline, failure, monkeypatch):
     output = pipeline.config.output_dir
     before = _snapshot(output)
@@ -314,7 +417,10 @@ def test_rollback_preserves_files_and_mtimes(pipeline, failure, monkeypatch):
     def replace_path(path, target):
         if failure == "replace" and target == output / "chunks.jsonl":
             raise OSError("simulated replace failure")
-        return real_replace(path, target)
+        replaced = real_replace(path, target)
+        if failure == "after-replace" and target == output / "chunks.jsonl":
+            raise KeyboardInterrupt("simulated interruption after replacement")
+        return replaced
 
     def verify(path):
         if (failure == "stage-validation" and path.parent == output) or (
@@ -325,14 +431,100 @@ def test_rollback_preserves_files_and_mtimes(pipeline, failure, monkeypatch):
 
     monkeypatch.setattr(Path, "replace", replace_path)
     monkeypatch.setattr(updates, "verify_dataset", verify)
-    with pytest.raises((ValueError, OSError), match="simulated"):
+    with pytest.raises((ValueError, OSError, KeyboardInterrupt), match="simulated"):
         pipeline.update(documents=[{"doc_id": "extra", "text": "Added text."}])
     assert _snapshot(output) == before
 
 
+def test_rollback_keeps_backup_and_restores_other_files(pipeline, monkeypatch):
+    output = pipeline.config.output_dir
+    before = _snapshot(output)
+    real_replace = os.replace
+    real_verify = updates.verify_dataset
+    restored = []
+
+    def replace_path(source, target):
+        if Path(source).parent.name == "backup":
+            restored.append(target.name)
+            if target.name == "chunks.jsonl":
+                raise OSError("simulated rollback failure")
+        return real_replace(source, target)
+
+    def verify(path):
+        if path == output:
+            raise ValueError("simulated live verification failure")
+        return real_verify(path)
+
+    monkeypatch.setattr(os, "replace", replace_path)
+    monkeypatch.setattr(updates, "verify_dataset", verify)
+    with pytest.raises(ValueError, match="simulated live verification failure") as failure:
+        pipeline.update(documents=[{"doc_id": "extra", "text": "Added text."}])
+    assert restored == ["manifest.json", "provenance.jsonl", "chunks.jsonl", "documents.jsonl"]
+    recovery, = output.glob(".nextlab-recovery-*")
+    assert str(recovery) in failure.value.__notes__[0]
+    assert (recovery / "chunks.jsonl").read_bytes() == before[Path("chunks.jsonl")][1]
+    for name in ("manifest.json", "provenance.jsonl", "documents.jsonl"):
+        assert (output / name).read_bytes() == before[Path(name)][1]
+
+
+@pytest.mark.parametrize("existing_ledger", [False, True])
+def test_run_failed_staging_verification_preserves_existing_files(pipeline, existing_ledger, monkeypatch):
+    from nextlab.data import pipeline as pipeline_module
+
+    output = pipeline.config.output_dir
+    ledger = output / "review/correction-ledger.jsonl"
+    if existing_ledger:
+        write_jsonl(ledger, [{"correction_id": "keep"}])
+    else:
+        ledger.unlink()
+        ledger.parent.rmdir()
+    before = _snapshot(output)
+    ledger_bytes = ledger.read_bytes() if existing_ledger else b""
+
+    class Collector:
+        def collect(self, config):
+            return [RawDocument("replacement", "local://replacement", "Replacement", "New content.")]
+
+    def fail_verification(path):
+        assert path.parent == output
+        assert (path / "manifest.json").is_file()
+        assert (path / "review/correction-ledger.jsonl").read_bytes() == ledger_bytes
+        raise ValueError("simulated staging verification failure")
+
+    monkeypatch.setattr(pipeline_module, "verify_dataset", fail_verification)
+    with pytest.raises(ValueError, match="simulated staging verification failure"):
+        DataPipeline(pipeline.config, collector=Collector()).run()
+    assert _snapshot(output) == before
+
+
+def test_run_rolls_back_new_files_when_live_verification_fails(tmp_path, monkeypatch):
+    from nextlab.data import pipeline as pipeline_module
+
+    raw = tmp_path / "raw"
+    write_jsonl(raw / "documents.jsonl", [{"text": "New content."}])
+    output = tmp_path / "output"
+
+    def verify(path):
+        if path == output:
+            raise ValueError("simulated live verification failure")
+        return verify_dataset(path)
+
+    monkeypatch.setattr(pipeline_module, "verify_dataset", verify)
+    with pytest.raises(ValueError, match="simulated live verification failure"):
+        DataPipeline(DataConfig(input_dir=raw, output_dir=output)).run()
+    assert list(output.iterdir()) == []
+
+
+@pytest.fixture
+def clean_data_env(monkeypatch):
+    for name in list(os.environ):
+        if name.startswith("NEXTLAB_DATA_"):
+            monkeypatch.delenv(name)
+
+
+@pytest.mark.usefixtures("clean_data_env")
 def test_update_cli_dry_run_and_version_sources(pipeline, tmp_path, monkeypatch, capsys):
     output = pipeline.config.output_dir
-    monkeypatch.delenv("NEXTLAB_DATA_DATASET_VERSION", raising=False)
     before = _snapshot(output)
     real_hashes = verify_dataset(output)["file_hashes"]
     args = ["update", "--dataset-dir", str(output), "--rechunk-all", "--chunker", "paragraph",
@@ -360,6 +552,7 @@ def test_update_cli_dry_run_and_version_sources(pipeline, tmp_path, monkeypatch,
     assert json.loads(capsys.readouterr().out)["dataset_version"] == "explicit"
 
 
+@pytest.mark.usefixtures("clean_data_env")
 def test_chunk_cli_file_inline_remove_and_apply(pipeline, tmp_path, capsys):
     output = pipeline.config.output_dir
 
@@ -403,7 +596,8 @@ def test_chunk_cli_file_inline_remove_and_apply(pipeline, tmp_path, capsys):
     assert "beta-000-000" in _rows(pipeline, "chunks", "chunk_id")
 
 
-def test_web_update_dry_run_does_not_create_files(pipeline, monkeypatch):
+@pytest.mark.parametrize("collector_kind", ["base", "inherited", "legacy_override"])
+def test_web_update_dry_run_does_not_create_files(pipeline, monkeypatch, collector_kind):
     from nextlab.data import adapters
     from nextlab_scraper import collector
 
@@ -425,13 +619,22 @@ def test_web_update_dry_run_does_not_create_files(pipeline, monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("A dry run attempted a disk write")
 
+    class InheritedCrawler(adapters.WebCrawlerCollector):
+        pass
+
+    class LegacyCrawler(adapters.WebCrawlerCollector):
+        def collect(self, config):
+            return super().collect(config)
+
     monkeypatch.setattr(collector.urllib.request, "urlopen", lambda request, **kwargs: Response(request.full_url))
     monkeypatch.setattr(collector.Fetcher, "_pace", lambda self: None)
     monkeypatch.setattr(collector.Fetcher, "_write_body", unexpected)
     monkeypatch.setattr(adapters, "TemporaryDirectory", unexpected)
     monkeypatch.setattr(updates, "TemporaryDirectory", unexpected)
     monkeypatch.setattr(Path, "mkdir", unexpected)
-    crawler = DataPipeline(replace(pipeline.config, collector="web_crawler", seed_urls=["https://example.test/page"]))
+    custom = {"base": None, "inherited": InheritedCrawler(), "legacy_override": LegacyCrawler()}
+    config = replace(pipeline.config, collector="web_crawler", seed_urls=["https://example.test/page"])
+    crawler = DataPipeline(config, collector=custom[collector_kind])
     result = crawler.update(dry_run=True)
     assert result["summary"]["documents_added"] == 1
     assert _snapshot(pipeline.config.output_dir) == before

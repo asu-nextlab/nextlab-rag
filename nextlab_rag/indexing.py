@@ -23,6 +23,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib.metadata import version
+from io import BytesIO, TextIOWrapper
 from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
@@ -151,9 +152,9 @@ def _iter_passages(
         start = next_start if next_start > start else end
 
 
-def _jsonl(path: Path) -> list[dict[str, Any]]:
+def _parse_jsonl(path: Path, raw: bytes) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8") as stream:
+    with TextIOWrapper(BytesIO(raw), encoding="utf-8") as stream:
         for line_number, line in enumerate(stream, 1):
             if not line.strip():
                 continue
@@ -214,12 +215,26 @@ def _corpus_files_signature(dataset_dir: Path) -> tuple[tuple[Any, ...], ...]:
 
 
 def _load_corpus(dataset_dir: Path) -> Corpus:
-    paths = _corpus_paths(dataset_dir)
-    chunks = _jsonl(paths["chunks.jsonl"])
-    documents = _unique_by(_jsonl(paths["documents.jsonl"]), "doc_id", "documents")
-    provenance = _unique_by(_jsonl(paths["provenance.jsonl"]), "doc_id", "provenance")
-    corrections = _unique_by(_jsonl(paths["review/correction-ledger.jsonl"]), "correction_id", "correction ledger")
-    uncertainties = _jsonl(paths[_UNCERTAINTIES_FILE]) if _UNCERTAINTIES_FILE in paths else []
+    rows = {}
+    file_hashes = {}
+    try:
+        dir_fd = os.open(dataset_dir, os.O_RDONLY | os.O_DIRECTORY)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise RagError(f"required reviewed export file is missing: {_REQUIRED_FILES[0]}") from exc
+    try:
+        fcntl.flock(dir_fd, fcntl.LOCK_SH)
+        for name, path in _corpus_paths(dataset_dir).items():
+            raw = path.read_bytes()
+            file_hashes[name] = hashlib.sha256(raw).hexdigest()
+            rows[name] = _parse_jsonl(path, raw)
+    finally:
+        os.close(dir_fd)
+
+    chunks = rows["chunks.jsonl"]
+    documents = _unique_by(rows["documents.jsonl"], "doc_id", "documents")
+    provenance = _unique_by(rows["provenance.jsonl"], "doc_id", "provenance")
+    corrections = _unique_by(rows["review/correction-ledger.jsonl"], "correction_id", "correction ledger")
+    uncertainties = rows.get(_UNCERTAINTIES_FILE, [])
     chunks_by_id: dict[str, dict[str, Any]] = {}
     for chunk in chunks:
         chunk_id = chunk.get("chunk_id")
@@ -246,7 +261,7 @@ def _load_corpus(dataset_dir: Path) -> Corpus:
         corrections=corrections,
         uncertainties=uncertainties,
         uncertainties_by_doc=uncertainties_by_doc,
-        file_hashes={name: _sha256(path) for name, path in sorted(paths.items())},
+        file_hashes=file_hashes,
     )
 
 
@@ -444,14 +459,20 @@ def _checkpoint_watchdog(timeout_seconds: float) -> Iterator[Callable[[], None]]
         signal.signal(signal.SIGALRM, old_handler)
 
 
-def _current(rag_dir: Path) -> tuple[Path, dict[str, Any]] | None:
+def _active_generation_dir(rag_dir: Path) -> Path | None:
     pointer = _read_json(rag_dir / "current.json")
     if not pointer:
         return None
     generation = pointer.get("generation")
-    if not isinstance(generation, str) or Path(generation).name != generation:
+    if not isinstance(generation, str) or generation in {"", ".."} or Path(generation).name != generation:
         raise IndexNotReadyError("the active index pointer is invalid")
-    generation_dir = rag_dir / "indexes" / generation
+    return rag_dir / "indexes" / generation
+
+
+def _current(rag_dir: Path) -> tuple[Path, dict[str, Any]] | None:
+    generation_dir = _active_generation_dir(rag_dir)
+    if generation_dir is None:
+        return None
     manifest = _read_json(generation_dir / "manifest.json")
     if manifest is None:
         raise IndexNotReadyError("the active index manifest is missing")
@@ -746,8 +767,13 @@ def _index_corpus(
         if incremental:
             update, unchanged = _plan_index_update(storage, manifest, force_rebuild)
             if unchanged is not None:
+                active_dir, active_manifest = unchanged
                 count = update.previous_count
-                return {**unchanged, **_update_summary(update, count, count, changed=False)}
+                result = {**active_manifest, **_update_summary(update, count, count, changed=False)}
+                failed = _cleanup_old_generations(active_dir.parent, active_dir.name)
+                if failed:
+                    result["cleanup_failed_generations"] = failed
+                return result
         else:
             active = _current(storage)
             if active:
@@ -770,25 +796,28 @@ def _index_corpus(
 
 def _plan_index_update(
     storage: Path, manifest: dict[str, Any], force_rebuild: bool,
-) -> tuple[_IndexUpdate, dict[str, Any] | None]:
+) -> tuple[_IndexUpdate, tuple[Path, dict[str, Any]] | None]:
+    active_dir = None
     try:
-        active = _current(storage)
+        active_dir = _active_generation_dir(storage)
+        active_manifest = _read_json(active_dir / "manifest.json") if active_dir is not None else {}
     except CheckpointTimeoutError:
         raise
     except (OSError, ValueError, RagError):
+        active_manifest = None
+    if active_manifest is None:
         reason = "forced" if force_rebuild else "active_manifest_unreadable"
-        return _IndexUpdate(0, {}, reason), None
+        return _IndexUpdate(_recover_passage_count(active_dir), {}, reason), None
 
-    active_dir, active_manifest = active if active else (None, {})
     count = active_manifest.get("passage_count")
     valid_count = type(count) is int and count >= 0
-    previous_count = count if valid_count else 0
+    previous_count = count if valid_count else _recover_passage_count(active_dir)
     if force_rebuild:
         return _IndexUpdate(previous_count, {}, "forced"), None
     if active_dir is None:
         return _IndexUpdate(0, {}, "no_active_generation"), None
     if not valid_count:
-        return _IndexUpdate(0, {}, "invalid_passage_count"), None
+        return _IndexUpdate(previous_count, {}, "invalid_passage_count"), None
     if active_manifest.get("status") != "complete":
         return _IndexUpdate(previous_count, {}, "active_generation_incomplete"), None
     for field in (
@@ -805,7 +834,7 @@ def _plan_index_update(
             active_manifest, signature=manifest["signature"], model_name=manifest["embedding_model"],
             file_hashes=manifest["corpus_files"],
         ):
-            return _IndexUpdate(previous_count, {}), active_manifest
+            return _IndexUpdate(previous_count, {}), (active_dir, active_manifest)
         vectors = _load_reusable_vectors(active_dir, active_manifest)
     except CheckpointTimeoutError:
         raise
@@ -826,6 +855,20 @@ def _update_summary(update: _IndexUpdate, passage_count: int, reused: int, *, ch
         "changed": changed,
         "rebuild_reason": update.rebuild_reason,
     }
+
+
+def _cleanup_old_generations(indexes: Path, active_generation: str) -> list[str]:
+    failed = []
+    with suppress(OSError):
+        for generation in indexes.iterdir():
+            if generation.name == active_generation:
+                continue
+            try:
+                if generation.is_dir():
+                    shutil.rmtree(generation)
+            except OSError:
+                failed.append(generation.name)
+    return failed
 
 
 def _build_generation(
@@ -927,14 +970,21 @@ def _build_generation(
             new_vectors = iter(embedded)
             vectors = [next(new_vectors) if vector is None else vector for vector in stored]
             reused += len(batch) - len(embedded)
-            points = [
-                models.PointStruct(
+            points = []
+            for (point_id, payload), vector in zip(batch, vectors, strict=True):
+                try:
+                    arr = np.asarray(vector, dtype=np.float64)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise RagError("embedding vector cannot be converted to float64") from exc
+                if arr.ndim != 1 or arr.shape[0] != dimension:
+                    raise RagError(f"embedding vector must have {dimension} values in one dimension")
+                if not np.isfinite(arr).all():
+                    raise RagError("embedding vector contains non-finite values")
+                points.append(models.PointStruct(
                     id=point_id,
-                    vector={DENSE_VECTOR_NAME: [float(value) for value in vector]},
+                    vector={DENSE_VECTOR_NAME: arr.tolist()},
                     payload=payload,
-                )
-                for (point_id, payload), vector in zip(batch, vectors, strict=True)
-            ]
+                ))
             client.upsert(collection_name=COLLECTION_NAME, points=points, wait=True)
             start += len(batch)
             stage_manifest["completed_passages"] = start
@@ -968,9 +1018,9 @@ def _build_generation(
     _rebuild_fast_index(stage, stage_manifest, require_sidecar=update is not None)
     os.replace(stage, generation_dir)
     _atomic_json(storage / "current.json", {"generation": generation})
-    for old_generation in indexes.iterdir():
-        if old_generation.is_dir() and old_generation.name != generation:
-            shutil.rmtree(old_generation)
+    failed = _cleanup_old_generations(indexes, generation)
+    if failed:
+        summary = {**summary, "cleanup_failed_generations": failed}
     _record_progress(
         progress_path,
         started=started,
@@ -978,7 +1028,7 @@ def _build_generation(
         total=passage_count,
         model_stage="published",
     )
-    return {**stage_manifest, **summary} if update else stage_manifest
+    return {**stage_manifest, **summary} if summary else stage_manifest
 
 
 def _validate_current_index(
@@ -1183,6 +1233,19 @@ def _qdrant_database(generation_dir: Path) -> Path:
     return generation_dir / "qdrant" / "collection" / COLLECTION_NAME / "storage.sqlite"
 
 
+def _read_qdrant_point_count(generation_dir: Path) -> int:
+    uri = _qdrant_database(generation_dir).as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
+        return connection.execute("SELECT count(*) FROM points").fetchone()[0]
+
+
+def _recover_passage_count(generation_dir: Path | None) -> int:
+    if generation_dir is not None:
+        with suppress(OSError, sqlite3.Error):
+            return _read_qdrant_point_count(generation_dir)
+    return 0
+
+
 def _stored_passage_count(generation_dir: Path, dimension: int) -> int:
     # Opening local Qdrant can write lock files and migrate persisted points.
     metadata = _read_json(generation_dir / "qdrant" / "meta.json")
@@ -1192,9 +1255,7 @@ def _stored_passage_count(generation_dir: Path, dimension: int) -> int:
     params = config.vectors.get(DENSE_VECTOR_NAME) if isinstance(config.vectors, dict) else None
     if params is None or params.size != dimension or params.distance != models.Distance.COSINE:
         raise IndexNotReadyError("the active Qdrant collection has an incompatible vector configuration")
-    uri = _qdrant_database(generation_dir).as_uri() + "?mode=ro&immutable=1"
-    with closing(sqlite3.connect(uri, uri=True)) as connection:
-        return connection.execute("SELECT count(*) FROM points").fetchone()[0]
+    return _read_qdrant_point_count(generation_dir)
 
 
 def _qdrant_stat(generation_dir: Path) -> _QdrantStat | None:
@@ -1205,8 +1266,16 @@ def _qdrant_stat(generation_dir: Path) -> _QdrantStat | None:
     return stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
+def _sidecar_content_sha256(payloads: list[dict[str, Any]], vectors: np.ndarray) -> str:
+    encoded = json.dumps(payloads, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(encoded)
+    digest.update(np.ascontiguousarray(vectors, dtype="<f8").tobytes())
+    return digest.hexdigest()
+
+
 def _read_fast_sidecar_data(
-    generation_dir: Path, manifest: dict[str, Any], qdrant_stat: _QdrantStat | None
+    generation_dir: Path, manifest: dict[str, Any], qdrant_stat: _QdrantStat | None,
+    *, require_checksum: bool = False,
 ) -> tuple[np.ndarray, list[dict[str, Any]]] | None:
     if qdrant_stat is None:
         return None
@@ -1220,6 +1289,9 @@ def _read_fast_sidecar_data(
             or metadata.get("passage_count") != count
             or metadata.get("qdrant_stat") != list(qdrant_stat)
         ):
+            return None
+        checksum = metadata.get("content_sha256")
+        if (require_checksum or "content_sha256" in metadata) and not isinstance(checksum, str):
             return None
         payloads = metadata.get("payloads")
         if not isinstance(payloads, list) or len(payloads) != count or not all(
@@ -1246,6 +1318,8 @@ def _read_fast_sidecar_data(
         restored = vectors.astype(np.float64)
         np.add(restored, residual, out=restored, where=residual != 0)
         restored.flat[precision_indices] = precision_values
+        if checksum is not None and checksum != _sidecar_content_sha256(payloads, restored):
+            return None
     except CheckpointTimeoutError:
         raise
     except (OSError, ValueError, TypeError, RuntimeError, KeyError, EOFError, BadZipFile, zlib.error):
@@ -1287,6 +1361,7 @@ def _write_fast_sidecar(
             "passage_count": len(payloads),
             "qdrant_stat": qdrant_stat,
             "payloads": payloads,
+            "content_sha256": _sidecar_content_sha256(payloads, vectors),
         })
     except OSError:
         with suppress(OSError):
@@ -1345,7 +1420,7 @@ def _reusable_vectors(vectors: np.ndarray, payloads: list[dict[str, Any]]) -> di
 
 
 def _load_reusable_vectors(generation_dir: Path, manifest: dict[str, Any]) -> dict[_PassageKey, np.ndarray]:
-    data = _read_fast_sidecar_data(generation_dir, manifest, _qdrant_stat(generation_dir))
+    data = _read_fast_sidecar_data(generation_dir, manifest, _qdrant_stat(generation_dir), require_checksum=True)
     if data is not None:
         try:
             return _reusable_vectors(*data)
@@ -1372,6 +1447,8 @@ def _rebuild_fast_index(
     else:
         with closing(client):
             vectors, payloads = _read_qdrant_passages(client, manifest)
+    if not np.isfinite(vectors).all():
+        raise IndexNotReadyError("staged collection contains non-finite dense vectors")
     qdrant_stat = _qdrant_stat(generation_dir)
     _write_fast_sidecar(generation_dir, manifest, vectors, payloads, qdrant_stat, required=require_sidecar)
     return _FastHybridIndex(vectors, payloads), qdrant_stat

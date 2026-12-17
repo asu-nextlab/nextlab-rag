@@ -96,11 +96,15 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --json requires --once", file=sys.stderr)
         return 2
 
-    from nextlab_rag.__main__ import _json, _print_answer, _print_search, _run_chat_cli
-    from nextlab_rag.errors import RagError
+    try:
+        from nextlab_rag.__main__ import _json, _print_answer, _print_search, _run_chat_cli
+        from nextlab_rag.errors import RagError
 
-    from .interfaces import RagConfig
-    from .pipeline import RagPipeline
+        from .interfaces import RagConfig
+        from .pipeline import RagPipeline
+    except ImportError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     try:
         file_data = load_config_file(args.config, section="rag") if args.config else {}
