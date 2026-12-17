@@ -1,0 +1,451 @@
+import hashlib
+import json
+from dataclasses import replace
+from io import BytesIO
+from pathlib import Path
+from stat import S_IMODE
+
+import pytest
+
+from nextlab.config import read_jsonl, write_json, write_jsonl
+from nextlab.data import DataConfig, DataPipeline, RawDocument, verify_dataset
+from nextlab.data import updates
+from nextlab.data.cli import main
+
+
+@pytest.fixture
+def pipeline(tmp_path):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    write_jsonl(raw / "documents.jsonl", [
+        {"doc_id": "alpha", "canonical_url": "local://alpha", "title": "Alpha", "text": "A" * 215},
+        {"doc_id": "beta", "canonical_url": "local://beta", "title": "Beta", "text": "Beta text."},
+    ])
+    output = tmp_path / "output"
+    pipeline = DataPipeline(DataConfig(
+        input_dir=raw, output_dir=output, chunker="paragraph", chunk_size=80, chunk_overlap=0,
+        dataset_version="original",
+    ))
+    pipeline.run()
+    return DataPipeline(replace(pipeline.config, input_dir=None, dataset_version="fallback"))
+
+
+@pytest.fixture
+def legacy(tmp_path):
+    output = tmp_path / "legacy"
+    doc = {
+        "doc_id": "legacy", "canonical_url": "https://example.test/legacy", "title": "Legacy",
+        "sections": [{"text": "Reviewed text."}], "rights_status": "licensed",
+        "review_correction_ids": ["review-one"], "fetched_at": "earlier",
+        "raw_path": "raw/legacy.html", "sha256": "capture-digest",
+    }
+    write_jsonl(output / "documents.jsonl", [doc])
+    write_jsonl(output / "chunks.jsonl", [
+        {"chunk_id": "legacy-chunk", "doc_id": "legacy", "text": "Reviewed text.", "rights_status": "licensed"},
+    ])
+    write_jsonl(output / "provenance.jsonl", [
+        {"doc_id": "legacy", "source_records": [{"path": "raw/legacy.html"}], "review_correction_ids": ["review-one"]},
+    ])
+    write_jsonl(output / "review/correction-ledger.jsonl", [{"correction_id": "review-one"}])
+    write_json(output / "review/provenance-overlays.json", {"legacy": {"verified": True}})
+    write_json(output / "review/term-scan.json", {"count": 1})
+    return DataPipeline(DataConfig(output_dir=output))
+
+
+def _rows(pipeline, table, id_key="doc_id"):
+    return {row[id_key]: row for row in read_jsonl(pipeline.config.output_dir / f"{table}.jsonl")}
+
+
+def _manifest(pipeline):
+    return json.loads((pipeline.config.output_dir / "manifest.json").read_text(encoding="utf-8"))
+
+
+def _snapshot(root):
+    paths = [root, *root.rglob("*")]
+    return {path.relative_to(root): (path.stat().st_mtime_ns, path.read_bytes() if path.is_file() else None)
+            for path in paths}
+
+
+def test_add_keeps_existing_rows_and_version(pipeline):
+    output = pipeline.config.output_dir
+    doc_file = output / "documents.jsonl"
+    original = read_jsonl(doc_file)
+    original_line = json.dumps(original[0], separators=(",", ":")) + "\r\n"
+    doc_file.write_bytes((original_line + json.dumps(original[1]) + "\n").encode())
+    doc_file.chmod(0o640)
+    result = pipeline.update(documents=[{"canonical_url": "local://new", "text": "New content."}])
+    new_id = hashlib.sha256(b"local://new").hexdigest()[:16]
+    assert result["dataset_version"] == "original"
+    assert result["summary"]["added_doc_ids"] == [new_id]
+    assert result["summary"]["added_chunk_ids"] == [f"{new_id}-000-000"]
+    assert doc_file.read_bytes().startswith(original_line.encode())
+    assert S_IMODE(doc_file.stat().st_mode) == 0o640
+    assert _rows(pipeline, "documents")[new_id]["rights_status"] == pipeline.config.rights_status
+    assert _manifest(pipeline)["file_hashes"] == verify_dataset(output)["file_hashes"]
+
+
+def test_legacy_add_and_rechunk_preserve_review_files(legacy):
+    output = legacy.config.output_dir
+    review = _snapshot(output / "review")
+    document, = _rows(legacy, "documents").values()
+    provenance, = _rows(legacy, "provenance").values()
+    result = legacy.update(documents=[{"text": "New content."}])
+    assert result["dataset_version"] == legacy.config.dataset_version
+    assert _rows(legacy, "documents")["legacy"] == document
+    assert _rows(legacy, "provenance")["legacy"] == provenance
+    assert "legacy-chunk" in _rows(legacy, "chunks", "chunk_id")
+
+    result = legacy.update(collect=False, rechunk_doc_ids=["legacy"])
+    assert result["summary"]["rechunked_doc_ids"] == ["legacy"]
+    chunks = _rows(legacy, "chunks", "chunk_id")
+    assert "legacy-chunk" not in chunks
+    assert chunks["legacy-000-000"]["text"] == "Reviewed text."
+    assert chunks["legacy-000-000"]["section_heading"] == ""
+    assert "license_status" not in chunks["legacy-000-000"]
+    assert _snapshot(output / "review") == review
+
+
+def test_document_update_by_id_removes_old_chunks(pipeline):
+    beta_chunks = [row for row in _rows(pipeline, "chunks", "chunk_id").values() if row["doc_id"] == "beta"]
+    result = pipeline.update(documents=[RawDocument("alpha", "local://alpha", "Alpha", "Short replacement.")])
+    assert result["summary"]["updated_doc_ids"] == ["alpha"]
+    assert result["summary"]["removed_chunk_ids"] == ["alpha-000-001", "alpha-000-002"]
+    chunks = list(_rows(pipeline, "chunks", "chunk_id").values())
+    assert [row["text"] for row in chunks if row["doc_id"] == "alpha"] == ["Short replacement."]
+    assert [row for row in chunks if row["doc_id"] == "beta"] == beta_chunks
+    assert _rows(pipeline, "provenance")["alpha"]["previous_content_sha256s"] == [
+        hashlib.sha256(b"A" * 215).hexdigest(),
+    ]
+
+
+def test_document_update_by_url_preserves_provenance_and_corrections(legacy):
+    old = _rows(legacy, "documents")["legacy"]
+    provenance = _rows(legacy, "provenance")["legacy"]
+    result = legacy.update(documents=[{
+        "doc_id": "other-id", "canonical_url": old["canonical_url"], "title": old["title"],
+        "text": "Revised text.", "rights_status": old["rights_status"], "source_path": "revised.html",
+    }])
+    assert result["summary"]["updated_doc_ids"] == ["legacy"]
+    document, = _rows(legacy, "documents").values()
+    assert document["doc_id"] == "legacy"
+    for key in ("review_correction_ids", "raw_path", "fetched_at", "sha256"):
+        assert document[key] == old[key]
+    updated, = _rows(legacy, "provenance").values()
+    assert updated["source_records"] == provenance["source_records"]
+    assert updated["review_correction_ids"] == ["review-one"]
+    assert updated["source_path"] == "revised.html"
+    assert updated["previous_content_sha256s"] == [hashlib.sha256(b"Reviewed text.").hexdigest()]
+    assert updated["updated_at"]
+    assert list(_rows(legacy, "chunks", "chunk_id")) == ["legacy-000-000"]
+
+
+def test_document_correction_override_preserves_provenance_history(legacy):
+    write_jsonl(legacy.config.output_dir / "review/correction-ledger.jsonl", [
+        {"correction_id": "review-one"}, {"correction_id": "review-two"},
+    ])
+    legacy.update(documents=[{
+        "doc_id": "legacy", "text": "New review.", "review_correction_ids": ["review-two"],
+    }])
+    assert _rows(legacy, "documents")["legacy"]["review_correction_ids"] == ["review-two"]
+    assert _rows(legacy, "provenance")["legacy"]["review_correction_ids"] == ["review-one", "review-two"]
+
+
+def test_document_noop_force_and_new_chunking(pipeline):
+    output = pipeline.config.output_dir
+    doc = RawDocument("alpha", "local://alpha", "", "A" * 215)
+    before = _snapshot(output)
+    result = pipeline.update(documents=[doc])
+    assert result["changed"] is False
+    assert result["summary"]["documents_unchanged"] == 1
+    assert _snapshot(output) == before
+    assert pipeline.update(documents=[doc], force=True)["summary"]["updated_doc_ids"] == ["alpha"]
+
+    changed = DataPipeline(replace(pipeline.config, chunk_size=60))
+    result = changed.update(documents=[doc])
+    assert result["summary"]["updated_doc_ids"] == ["alpha"]
+    assert result["summary"]["added_chunk_ids"] == ["alpha-000-003"]
+    assert _rows(pipeline, "documents")["alpha"]["title"] == "Alpha"
+
+
+def test_redacted_document_retains_correct_content_hash(pipeline):
+    redacting = DataPipeline(replace(pipeline.config, redactor="regex_pii"))
+    row = {"doc_id": "private", "text": "Contact person@example.test"}
+    result = redacting.update(documents=[row])
+    doc = _rows(pipeline, "documents")["private"]
+    assert doc["text"] == "Contact [REDACTED_EMAIL]"
+    assert doc["content_sha256"] == hashlib.sha256(doc["text"].encode()).hexdigest()
+    assert result["redaction_counts"]["email"] == 2
+    assert redacting.update(documents=[row])["changed"] is False
+
+
+def test_remove_and_rechunk_without_collecting(pipeline):
+    class UnexpectedCollector:
+        def collect(self, config):
+            pytest.fail("Should not collect when collect is False")
+
+    reconfigured = DataPipeline(replace(pipeline.config, chunk_size=60), collector=UnexpectedCollector())
+    result = reconfigured.update(
+        documents=[{"doc_id": "third", "text": "Third."}], collect=False, rechunk_doc_ids=["alpha"],
+    )
+    assert result["summary"]["rechunked_doc_ids"] == ["alpha"]
+    result = reconfigured.update(collect=False, remove_doc_ids=["alpha"], remove_urls=["local://beta"], rechunk_all=True)
+    assert result["summary"]["removed_doc_ids"] == ["alpha", "beta"]
+    assert result["summary"]["rechunked_doc_ids"] == ["third"]
+    assert result["counts"] == {"documents": 1, "chunks": 1, "provenance": 1}
+    assert set(_rows(pipeline, "provenance")) == {"third"}
+    assert {row["doc_id"] for row in _rows(pipeline, "chunks", "chunk_id").values()} == {"third"}
+
+
+def test_collection_resolution_for_injected_collector(pipeline):
+    class FixtureCollector:
+        def collect(self, config):
+            return [RawDocument("collected", "local://collected", "", "Collected text.")]
+
+    collecting = DataPipeline(pipeline.config, collector=FixtureCollector())
+    result = collecting.update(documents=[{"doc_id": "sent", "text": "Sent text."}])
+    assert result["summary"]["added_doc_ids"] == ["sent"]
+    assert collecting.update()["summary"]["added_doc_ids"] == ["collected"]
+    assert collecting.update(documents=[{"doc_id": "sent", "text": "New sent text."}], collect=True)["summary"][
+        "documents_unchanged"
+    ] == 1
+
+
+@pytest.mark.parametrize(("request_args", "message"), [
+    ({"documents": [{"doc_id": "alpha", "canonical_url": "local://beta", "text": "Conflict"}]}, "Conflicting"),
+    ({"documents": [{"doc_id": "alpha", "text": "One"}, {"canonical_url": "local://alpha", "text": "Two"}]}, "Duplicate"),
+    ({"documents": [{"doc_id": "alpha", "text": "One"}], "remove_doc_ids": ["alpha"]}, "Cannot remove and update"),
+    ({"remove_doc_ids": ["missing"]}, "Unknown doc_id"),
+    ({"remove_urls": ["local://missing"]}, "Unknown canonical_url"),
+    ({"rechunk_doc_ids": ["missing"]}, "Unknown doc_id"),
+    ({"rechunk_doc_ids": ["alpha"], "remove_doc_ids": ["alpha"]}, "Cannot remove and re-chunk"),
+    ({}, "Specify documents"),
+])
+def test_invalid_document_edits(pipeline, request_args, message):
+    before = _snapshot(pipeline.config.output_dir)
+    with pytest.raises(ValueError, match=message):
+        pipeline.update(**request_args)
+    assert _snapshot(pipeline.config.output_dir) == before
+
+
+def test_ambiguous_url(pipeline):
+    path = pipeline.config.output_dir / "documents.jsonl"
+    first, second = read_jsonl(path)
+    second["canonical_url"] = first["canonical_url"]
+    write_jsonl(path, [first, second])
+    with pytest.raises(ValueError, match="Ambiguous canonical_url"):
+        pipeline.update(documents=[{"canonical_url": first["canonical_url"], "text": "Ambiguous."}])
+
+
+def test_chunk_add_explicit_and_auto_ids(pipeline):
+    result = pipeline.update_chunks(add=[
+        {"doc_id": "alpha", "text": "Automatic."},
+        {"doc_id": "alpha", "text": "Explicit.", "chunk_id": "alpha-manual-001"},
+    ])
+    assert result["summary"]["added_chunk_ids"] == ["alpha-manual-002", "alpha-manual-001"]
+    chunks = _rows(pipeline, "chunks", "chunk_id")
+    auto = chunks["alpha-manual-002"]
+    assert auto["rights_status"] == "unreviewed-local"
+    assert auto["license_status"] == "unknown"
+    assert auto["chunk_index"] == 3
+    assert auto["section_heading"] == ""
+    assert auto["section_level"] == 0
+    assert auto["review_correction_ids"] == []
+    assert result["dataset_version"] == "original"
+    assert _manifest(pipeline)["config"]["chunker"] == "paragraph"
+
+
+def test_chunk_update_reparent_upsert_remove_and_redact(legacy):
+    output = legacy.config.output_dir
+    legacy.update(documents=[{"doc_id": "new", "text": "New document."}])
+    redacting = DataPipeline(replace(legacy.config, redactor="regex_pii"))
+    result = redacting.update_chunks(
+        update=[{"chunk_id": "legacy-chunk", "doc_id": "new", "text": "Write to person@example.test",
+                 "section_heading": "person@example.test", "review_correction_ids": ["review-one"]}],
+        upsert=[{"chunk_id": "manual", "doc_id": "legacy", "text": "Added by upsert."}],
+        remove=["new-000-000"],
+    )
+    assert result["summary"]["updated_chunk_ids"] == ["legacy-chunk"]
+    assert result["summary"]["added_chunk_ids"] == ["manual"]
+    assert result["summary"]["removed_chunk_ids"] == ["new-000-000"]
+    assert result["redaction_counts"] == {"email": 2}
+    chunk = _rows(legacy, "chunks", "chunk_id")["legacy-chunk"]
+    assert chunk["doc_id"] == "new"
+    assert chunk["rights_status"] == "licensed"
+    assert chunk["review_correction_ids"] == ["review-one"]
+    assert chunk["text"] == "Write to [REDACTED_EMAIL]"
+    assert chunk["section_heading"] == "[REDACTED_EMAIL]"
+    result = redacting.update_chunks(upsert=[{"chunk_id": "manual", "text": "Updated by upsert."}])
+    assert result["summary"]["updated_chunk_ids"] == ["manual"]
+    assert result["redaction_counts"] == {"email": 2}
+    result = redacting.update_chunks(update=[{"chunk_id": "manual", "text": "Updated by upsert."}])
+    assert result["changed"] is False
+    assert result["summary"]["chunks_unchanged"] == 1
+    assert verify_dataset(output)["chunks"] == 2
+
+
+@pytest.mark.parametrize(("edits", "message"), [
+    ({"add": [{"doc_id": "missing", "text": "New."}]}, "unknown doc_id"),
+    ({"add": [{"doc_id": "alpha", "text": "New.", "chunk_id": "alpha-000-000"}]}, "Duplicate chunk_id"),
+    ({"add": [{"doc_id": "alpha", "text": "New.", "chunk_id": " "}]}, "Missing chunk_id"),
+    ({"add": [{"doc_id": "alpha", "text": " "}]}, "non-empty text"),
+    ({"add": [{"doc_id": "alpha", "text": "New.", "rights_status": "", "license_status": None}]}, "Missing rights"),
+    ({"update": [{"chunk_id": "missing", "text": "New."}]}, "Unknown chunk_id"),
+    ({"update": [{"chunk_id": "alpha-000-000", "doc_id": "missing"}]}, "unknown doc_id"),
+    ({"update": [{"chunk_id": "alpha-000-000", "text": None}]}, "non-empty text"),
+    ({"update": [{"chunk_id": "alpha-000-000", "review_correction_ids": ["missing"]}]}, "Unknown review_correction_ids"),
+    ({"update": [{"chunk_id": "alpha-000-000", "text": "New."}], "remove": ["alpha-000-000"]}, "Conflicting"),
+    ({"remove": ["missing"]}, "Unknown chunk_id"),
+    ({}, "Specify chunk edits"),
+])
+def test_invalid_chunk_edits(pipeline, edits, message):
+    before = _snapshot(pipeline.config.output_dir)
+    with pytest.raises(ValueError, match=message):
+        pipeline.update_chunks(**edits)
+    assert _snapshot(pipeline.config.output_dir) == before
+
+
+@pytest.mark.parametrize("failure", ["stage-validation", "replace", "output-validation"])
+def test_rollback_preserves_files_and_mtimes(pipeline, failure, monkeypatch):
+    output = pipeline.config.output_dir
+    before = _snapshot(output)
+    real_replace = Path.replace
+    real_verify = updates.verify_dataset
+
+    def replace_path(path, target):
+        if failure == "replace" and target == output / "chunks.jsonl":
+            raise OSError("simulated replace failure")
+        return real_replace(path, target)
+
+    def verify(path):
+        if (failure == "stage-validation" and path.parent == output) or (
+            failure == "output-validation" and path == output
+        ):
+            raise ValueError("simulated validation failure")
+        return real_verify(path)
+
+    monkeypatch.setattr(Path, "replace", replace_path)
+    monkeypatch.setattr(updates, "verify_dataset", verify)
+    with pytest.raises((ValueError, OSError), match="simulated"):
+        pipeline.update(documents=[{"doc_id": "extra", "text": "Added text."}])
+    assert _snapshot(output) == before
+
+
+def test_update_cli_dry_run_and_version_sources(pipeline, tmp_path, monkeypatch, capsys):
+    output = pipeline.config.output_dir
+    monkeypatch.delenv("NEXTLAB_DATA_DATASET_VERSION", raising=False)
+    before = _snapshot(output)
+    real_hashes = verify_dataset(output)["file_hashes"]
+    args = ["update", "--dataset-dir", str(output), "--rechunk-all", "--chunker", "paragraph",
+            "--chunk-size", "80", "--chunk-overlap", "0"]
+    assert main([*args, "--output-dir", str(tmp_path / "unused"), "--dry-run", "--json"]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["changed"] and preview["dry_run"]
+    assert preview["dataset_version"] == "original"
+    assert preview["file_hashes"] == real_hashes
+    assert _snapshot(output) == before
+    assert main(args) == 0
+    assert capsys.readouterr().out.startswith("Updated dataset original")
+    assert _manifest(pipeline)["dataset_version"] == "original"
+
+    config = tmp_path / "data.toml"
+    config.write_text('dataset_version = "configured"\n', encoding="utf-8")
+    version_only = ["update", "--dataset-dir", str(output), "--config", str(config), "--json"]
+    assert main(version_only) == 0
+    assert json.loads(capsys.readouterr().out)["dataset_version"] == "configured"
+    assert _manifest(pipeline)["config"]["chunker"] == "paragraph"
+    monkeypatch.setenv("NEXTLAB_DATA_DATASET_VERSION", "environment")
+    assert main(version_only) == 0
+    assert json.loads(capsys.readouterr().out)["dataset_version"] == "environment"
+    assert main([*version_only, "--dataset-version", "explicit"]) == 0
+    assert json.loads(capsys.readouterr().out)["dataset_version"] == "explicit"
+
+
+def test_chunk_cli_file_inline_remove_and_apply(pipeline, tmp_path, capsys):
+    output = pipeline.config.output_dir
+
+    def cli(command, *arguments):
+        assert main(["chunks", command, "--dataset-dir", str(output), *arguments]) == 0
+        return capsys.readouterr().out
+
+    add_path = tmp_path / "add.json"
+    write_json(add_path, [{"chunk_id": "from-file", "doc_id": "beta", "text": "From JSON."}])
+    result = json.loads(cli("add", "--file", str(add_path), "--doc-id", "beta", "--text", "Inline.", "--json"))
+    assert result["summary"]["added_chunk_ids"] == ["from-file", "beta-manual-001"]
+    assert cli("update", "--chunk-id", "from-file", "--text", "Updated.").startswith("Updated dataset original")
+    assert json.loads(cli("upsert", "--doc-id", "beta", "--chunk-id", "upserted", "--text", "Upserted.", "--json"))[
+        "summary"
+    ]["added_chunk_ids"] == ["upserted"]
+    remove_file = tmp_path / "remove.json"
+    write_json(remove_file, [{"chunk_id": "from-file"}])
+    assert json.loads(cli("remove", "--file", str(remove_file), "--chunk-id", "upserted", "--json"))["summary"][
+        "removed_chunk_ids"
+    ] == ["from-file", "upserted"]
+
+    patch = tmp_path / "changes.jsonl"
+    write_jsonl(patch, [
+        {"op": "remove", "chunk_id": "beta-manual-001"},
+        {"op": "update", "chunk_id": "alpha-000-000", "text": "Shorter."},
+        {"op": "add", "doc_id": "beta", "text": "An extra chunk."},
+    ])
+    before = _snapshot(output)
+    preview = json.loads(cli("apply", "--patch", str(patch), "--dry-run", "--json"))
+    assert preview["dry_run"] and preview["summary"]["chunks_updated"] == 1
+    assert _snapshot(output) == before
+    result = json.loads(cli("apply", "--patch", str(patch), "--dataset-version", "next", "--json"))
+    assert result["dataset_version"] == "next"
+    assert _manifest(pipeline)["dataset_version"] == "next"
+    assert _rows(pipeline, "chunks", "chunk_id")["alpha-000-000"]["text"] == "Shorter."
+
+    object_patch = tmp_path / "changes.json"
+    write_json(object_patch, {"remove": ["beta-000-000"], "upsert": [{"doc_id": "missing", "text": "Unknown."}]})
+    assert main(["chunks", "apply", "--dataset-dir", str(output), "--patch", str(object_patch)]) == 2
+    assert "unknown doc_id" in capsys.readouterr().err
+    assert "beta-000-000" in _rows(pipeline, "chunks", "chunk_id")
+
+
+def test_web_update_dry_run_does_not_create_files(pipeline, monkeypatch):
+    from nextlab.data import adapters
+    from nextlab_scraper import collector
+
+    before = _snapshot(pipeline.config.output_dir)
+
+    class Response(BytesIO):
+        def __init__(self, url):
+            self.url = url
+            if url.endswith("/robots.txt"):
+                super().__init__(b"User-agent: *\nDisallow:")
+                self.headers = {"Content-Type": "text/plain"}
+            else:
+                super().__init__(b"<h1>Web</h1><p>Collected text.</p>")
+                self.headers = {"Content-Type": "text/html"}
+
+        def geturl(self):
+            return self.url
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A dry run attempted a disk write")
+
+    monkeypatch.setattr(collector.urllib.request, "urlopen", lambda request, **kwargs: Response(request.full_url))
+    monkeypatch.setattr(collector.Fetcher, "_pace", lambda self: None)
+    monkeypatch.setattr(collector.Fetcher, "_write_body", unexpected)
+    monkeypatch.setattr(adapters, "TemporaryDirectory", unexpected)
+    monkeypatch.setattr(updates, "TemporaryDirectory", unexpected)
+    monkeypatch.setattr(Path, "mkdir", unexpected)
+    crawler = DataPipeline(replace(pipeline.config, collector="web_crawler", seed_urls=["https://example.test/page"]))
+    result = crawler.update(dry_run=True)
+    assert result["summary"]["documents_added"] == 1
+    assert _snapshot(pipeline.config.output_dir) == before
+
+
+def test_manifest_history_is_capped(pipeline):
+    output = pipeline.config.output_dir
+    manifest = _manifest(pipeline)
+    history = [{"timestamp": str(number)} for number in range(50)]
+    manifest["update_history"] = history
+    write_json(output / "manifest.json", manifest)
+    result = pipeline.update_chunks(dataset_version="second")
+    assert result["dataset_version"] == "second"
+    manifest = _manifest(pipeline)
+    assert manifest["update_history"][:-1] == history[1:]
+    assert manifest["last_update"] == manifest["update_history"][-1]
+    assert manifest["last_update"]["operation"] == "chunks"

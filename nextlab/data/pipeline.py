@@ -1,7 +1,7 @@
 """Build and verify datasets and reviewed exports."""
 
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,7 +19,7 @@ from .adapters import (
     SlidingWindowChunker,
     WebCrawlerCollector,
 )
-from .interfaces import Chunker, DataConfig, DocumentNormalizer, Redactor, SourceCollector
+from .interfaces import Chunker, DataConfig, DocumentNormalizer, RawDocument, Redactor, SourceCollector
 
 COLLECTORS: dict[str, Callable[[], SourceCollector]] = {"local_files": LocalFilesCollector, "web_crawler": WebCrawlerCollector}
 NORMALIZERS: dict[str, Callable[[], DocumentNormalizer]] = {"default": DefaultNormalizer, "passthrough": PassthroughNormalizer}
@@ -106,10 +106,49 @@ class DataPipeline:
         chunker: Chunker | None = None,
     ) -> None:
         self.config = config
+        self._custom_collector = collector is not None
         self.collector = collector if collector is not None else resolve_component(COLLECTORS, config.collector, "collector")
         self.normalizer = normalizer if normalizer is not None else resolve_component(NORMALIZERS, config.normalizer, "normalizer")
         self.redactor = redactor if redactor is not None else resolve_component(REDACTORS, config.redactor, "redactor")
         self.chunker = chunker if chunker is not None else resolve_component(CHUNKERS, config.chunker, "chunker")
+
+    def update(
+        self,
+        *,
+        documents: Sequence[RawDocument | Mapping[str, Any]] | None = None,
+        collect: bool | None = None,
+        remove_doc_ids: Sequence[str] = (),
+        remove_urls: Sequence[str] = (),
+        rechunk_doc_ids: Sequence[str] = (),
+        rechunk_all: bool = False,
+        force: bool = False,
+        dry_run: bool = False,
+        dataset_version: str | None = None,
+    ) -> dict[str, Any]:
+        from .updates import update_dataset
+
+        return update_dataset(
+            self, documents=documents, collect=collect, remove_doc_ids=remove_doc_ids,
+            remove_urls=remove_urls, rechunk_doc_ids=rechunk_doc_ids, rechunk_all=rechunk_all,
+            force=force, dry_run=dry_run, dataset_version=dataset_version,
+        )
+
+    def update_chunks(
+        self,
+        *,
+        add: Sequence[Mapping[str, Any]] = (),
+        update: Sequence[Mapping[str, Any]] = (),
+        upsert: Sequence[Mapping[str, Any]] = (),
+        remove: Sequence[str] = (),
+        dry_run: bool = False,
+        dataset_version: str | None = None,
+    ) -> dict[str, Any]:
+        from .updates import update_dataset_chunks
+
+        return update_dataset_chunks(
+            self, add=add, update=update, upsert=upsert, remove=remove,
+            dry_run=dry_run, dataset_version=dataset_version,
+        )
 
     def run(self) -> dict[str, Any]:
         documents, chunks, provenance = [], [], []
