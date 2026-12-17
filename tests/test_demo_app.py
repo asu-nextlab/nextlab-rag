@@ -2,19 +2,21 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import urllib.error
+import urllib.request
 
 import pytest
 
 from demo.app import (
     REPO,
     ChatResponse,
-    build_ui,
-    header_html,
+    build_server,
+    build_service,
     load_question_banks,
     resolve_demo_config,
-    sources_panel,
-    status_html,
 )
+from demo.service import serialize_response
 from nextlab.config import ConfigError
 from nextlab.rag.pipeline import RagPipeline
 
@@ -118,12 +120,13 @@ def test_invalid_port(args, env, message):
         resolve_demo_config(args, env)
 
 
-def test_resolve_config_cli_does_not_import_gradio():
+def test_resolve_config_cli_stays_lightweight():
     script = """
 import runpy
 import sys
 
-sys.modules["gradio"] = None
+for blocked in ("gradio", "fastapi", "uvicorn", "torch", "transformers", "peft"):
+    sys.modules[blocked] = None
 runpy.run_path("demo/app.py", run_name="__main__")
 """
     env = {key: value for key, value in os.environ.items() if not key.startswith("NEXTLAB_") and key != "PORT"}
@@ -151,50 +154,48 @@ runpy.run_path("demo/app.py", run_name="__main__")
     assert "private-api-key" not in completed.stdout
 
 
-def test_header_html_uses_active_settings(tmp_path):
-    rendered = header_html(
-        "OpenAI-compatible endpoint",
-        model_label="<custom model>",
-        retrieval_mode="bm25",
-        rag_dir=tmp_path / "index",
-        title="Custom assistant",
-    )
-    for value in ("Custom assistant", "&lt;custom model&gt;", "OpenAI-compatible endpoint", "bm25", str(tmp_path)):
-        assert value in rendered
-
-
-def test_status_and_sources():
+def test_serialize_response_sanitizes_urls_and_marks_citations():
     response = ChatResponse(
         text="An answer [S1]",
         route="rag",
         reason="test",
-        sources=[{
-            "id": "S1",
-            "title": "<report>",
-            "canonical_url": "https://example.com/report",
-            "passage_text": "Evidence here",
-            "score": 0.53,
-        }],
+        sources=[
+            {
+                "id": "S1",
+                "title": "<report>",
+                "canonical_url": "https://example.com/report",
+                "passage_text": "Evidence   here",
+                "score": 0.53123,
+            },
+            {
+                "id": "S2",
+                "title": "Unsafe link",
+                "canonical_url": "javascript:alert(1)",
+                "passage_text": "Second passage",
+                "score": 0.21,
+            },
+        ],
         cited_ids=["S1"],
         retrieval_query="Question",
         abstained=False,
         citation_validation=None,
-        elapsed_seconds=0.2,
+        elapsed_seconds=0.234,
         backend_name="stub",
     )
-    status = status_html(response, "auto")
-    assert "Next Lab RAG" in status
-    assert "1 source, cited S1" in status
-    assert "0.2s" in status
-    sources = sources_panel(response)
-    assert "&lt;report&gt;" in sources
-    assert 'href="https://example.com/report"' in sources
-    assert "Evidence here" in sources
-    assert 'class="cite-pill"' in sources
-    response.sources[0]["canonical_url"] = "javascript:alert(1)"
-    assert "javascript:" not in sources_panel(response)
-    response.sources = []
-    assert "No Next Lab sources" in sources_panel(response)
+    payload = serialize_response(response, "auto")
+    assert payload["route"] == "rag"
+    assert payload["cited_ids"] == ["S1"]
+    assert payload["elapsed_seconds"] == 0.23
+    assert payload["sources"][0] == {
+        "id": "S1",
+        "title": "<report>",
+        "url": "https://example.com/report",
+        "score": 0.531,
+        "snippet": "Evidence here",
+        "cited": True,
+    }
+    assert payload["sources"][1]["url"] is None
+    assert payload["sources"][1]["cited"] is False
 
 
 def test_load_question_banks_with_missing_or_partial_data(tmp_path):
@@ -210,31 +211,139 @@ def test_load_question_banks_with_missing_or_partial_data(tmp_path):
     assert load_question_banks(tmp_path) == {"Dev questions (v3)": ["First question"]}
 
 
-def test_build_ui_and_keep_conversations_separate(tmp_path):
-    gradio = pytest.importorskip("gradio")
-
+def test_service_keeps_sessions_separate_and_resets(tmp_path):
     class StubBackend:
         name = "stub"
 
         def stream(self, messages, **kwargs):
-            yield "Test reply"
+            yield "Test "
+            yield "reply"
 
     config = resolve_demo_config(["--title", "Fixture assistant", "--retrieval-mode", "dense"], {})
     backend = StubBackend()
     pipeline = RagPipeline(config.rag_config(), backend=backend)
-    ui = build_ui(pipeline, backend=backend, config=config, question_bank_root=tmp_path)
-    assert isinstance(ui, gradio.Blocks)
-    assert ui.title == "Fixture assistant"
-    assert any(
-        component["props"].get("value") == "No local question banks found."
-        for component in ui.config["components"]
+    service = build_service(pipeline, backend=backend, config=config, question_bank_root=tmp_path)
+
+    public = service.public_config()
+    assert public["title"] == "Fixture assistant"
+    assert public["defaults"]["retrieval_mode"] == "dense"
+    assert public["eval_total"] == 0
+    assert public["eval_questions"] == []
+    assert len(public["suggestions"]) == 4
+
+    first_events = list(service.stream_turn(None, "First", mode="chat", retrieval_mode="dense"))
+    second_events = list(service.stream_turn(None, "Second", mode="chat", retrieval_mode="bm25"))
+
+    first_sid = first_events[0][1]["session_id"]
+    second_sid = second_events[0][1]["session_id"]
+    assert first_sid != second_sid
+    assert first_events[-1][0] == "done"
+    assert first_events[-1][1]["text"] == "Test reply"
+
+    first_session = service.get_session(first_sid)
+    second_session = service.get_session(second_sid)
+    assert first_session is not None and second_session is not None
+    assert first_session is not second_session
+    assert first_session.history[0].content == "First"
+    assert second_session.history[0].content == "Second"
+    assert second_session.retrieval_mode == "bm25"
+
+    assert service.reset_session(first_sid) == {"reset": True, "cleared_existing": True}
+    assert service.get_session(first_sid) is None
+
+
+def test_http_server_serves_ui_config_and_sse_stream(tmp_path):
+    class StubBackend:
+        name = "stub"
+
+        def stream(self, messages, **kwargs):
+            yield "Hello "
+            yield "world"
+
+    eval_dir = tmp_path / "eval"
+    eval_dir.mkdir()
+    (eval_dir / "questions.v3.jsonl").write_text(
+        '{"split":"dev","question":"Sample eval question?"}\n',
+        encoding="utf-8",
     )
 
-    respond = next(event.fn for event in ui.fns.values() if event.api_name == "respond")
-    first = list(respond("First", [], None, "chat", "natural", "dense", False))[-1]
-    second = list(respond("Second", [], None, "chat", "natural", "bm25", False))[-1]
-    assert first[0][-1]["content"] == "Test reply"
-    assert first[1] is not second[1]
-    assert first[1].history[0].content == "First"
-    assert second[1].history[0].content == "Second"
-    assert second[1].retrieval_mode == "bm25"
+    config = resolve_demo_config(["--title", "Next Lab Demo"], {})
+    backend = StubBackend()
+    pipeline = RagPipeline(config.rag_config(), backend=backend)
+    server = build_server(
+        pipeline,
+        backend=backend,
+        config=config,
+        question_bank_root=tmp_path,
+        host="127.0.0.1",
+        port=0,
+    )
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    try:
+        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+            assert resp.status == 200
+            html_body = resp.read().decode("utf-8")
+            assert "Next Lab Assistant" in html_body
+            assert "/assets/app.js" in html_body
+
+        with urllib.request.urlopen(f"{base}/api/config", timeout=5) as resp:
+            cfg = json.loads(resp.read().decode("utf-8"))
+            assert cfg["title"] == "Next Lab Demo"
+            assert cfg["eval_total"] == 1
+            assert cfg["eval_questions"][0]["question"] == "Sample eval question?"
+
+        req = urllib.request.Request(
+            f"{base}/api/chat/stream",
+            data=json.dumps({"message": "Hi there", "mode": "chat"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Type"].startswith("text/event-stream")
+            raw_stream = resp.read().decode("utf-8")
+
+        events = []
+        for block in raw_stream.strip().split("\n\n"):
+            event_name = None
+            data = None
+            for line in block.splitlines():
+                if line.startswith("event:"):
+                    event_name = line.split(":", 1)[1].strip()
+                elif line.startswith("data:"):
+                    data = json.loads(line.split(":", 1)[1].strip())
+            events.append((event_name, data))
+
+        assert events[0][0] == "start"
+        session_id = events[0][1]["session_id"]
+        deltas = [data["text"] for name, data in events if name == "delta"]
+        assert "".join(deltas) == "Hello world"
+        assert events[-1][0] == "done"
+        assert events[-1][1]["text"] == "Hello world"
+
+        reset_req = urllib.request.Request(
+            f"{base}/api/sessions/reset",
+            data=json.dumps({"session_id": session_id}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(reset_req, timeout=5) as resp:
+            assert json.loads(resp.read().decode("utf-8")) == {"reset": True, "cleared_existing": True}
+
+        bad_req = urllib.request.Request(
+            f"{base}/api/chat/stream",
+            data=json.dumps({"message": "   "}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(bad_req, timeout=5)
+        assert exc_info.value.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)

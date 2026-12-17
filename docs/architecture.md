@@ -3,7 +3,7 @@
 `nextlab/` contains the four pipelines and their CLI commands. Each pipeline takes
 a typed config and exposes its main operations as Python methods or functions.
 `python -m nextlab` and the installed `nextlab` command use the same dispatcher.
-The checkout also includes the Gradio app in `demo/`.
+The checkout also includes the web demo in `demo/`.
 
 ## Data
 
@@ -76,7 +76,7 @@ search code takes a transient advisory lock and validates the current pointer
 and manifest. If the fast index cache is missing or stale, it can regenerate
 those fast index files from Qdrant.
 
-The demo warms the RAG pipeline once. Each Gradio session gets its own assistant
+The demo warms the RAG pipeline once. Each browser session gets its own assistant
 and history. The assistants use the pipeline's shared embedder and reranker.
 
 ## Training

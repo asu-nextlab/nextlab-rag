@@ -1,7 +1,7 @@
 # Next Lab RAG
 
 Build datasets, run retrieval and chat, fine-tune models, and compare results with
-the four Next Lab pipelines and a local Gradio demo.
+the four Next Lab pipelines and a local web demo.
 
 - The public model includes BF16 weights and a 775 MB Q8_0 GGUF. [satyalyadav/nextlab-qwen3.5-0.8b](https://huggingface.co/satyalyadav/nextlab-qwen3.5-0.8b)
 - The private `v5/` corpus has 786 documents, 8,215 chunks, and an index of 12,703 passages. [satyalyadav/nextlab-corpus](https://huggingface.co/datasets/satyalyadav/nextlab-corpus)
