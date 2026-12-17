@@ -1,0 +1,11 @@
+# Run nextlab train run --config configs/train.toml --dry-run from the repository root.
+# Set the input paths to your prepared splits and leakage-check benchmark.
+train_file = "training/data/nextlab-example/sft_train.jsonl"
+val_file = "training/data/nextlab-example/sft_val.jsonl"
+eval_files = ["eval/questions.v3.jsonl"]
+run_dir = "training/runs/nextlab-example"
+model_id = "Qwen/Qwen3.5-0.8B"
+# Use lora, qlora, or full_bf16. Install the qlora extra for 4-bit training.
+method = "qlora"
+epochs = 2
+lr = 0.0001

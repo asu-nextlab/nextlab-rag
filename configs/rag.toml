@@ -1,0 +1,12 @@
+# Use with nextlab rag search --config configs/rag.toml "What is ASUniverse?"
+# Run from the repository root after downloading the reviewed dataset and index.
+repo_root = "."
+dataset_dir = "dataset"
+rag_dir = ".rag"
+embedder = "fastembed"
+embedding_model = "BAAI/bge-small-en-v1.5"
+# Use hybrid, dense, or bm25. Enable a reranker with fastembed or cross_encoder.
+retrieval_mode = "hybrid"
+reranker = "none"
+top_k = 5
+prompt_style = "qwen"

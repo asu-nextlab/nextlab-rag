@@ -1,0 +1,11 @@
+# Run from the repository root with nextlab data run --config configs/data.toml.
+# Set input_dir to the folder of raw files you want to process.
+input_dir = "raw"
+output_dir = "captures/nextlab-example/dataset"
+dataset_version = "v1"
+collector = "local_files"
+normalizer = "default"
+redactor = "none"
+chunker = "sliding_window"
+chunk_size = 1200
+chunk_overlap = 150

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nextlab-rag"
+version = "0.2.0"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+rag = ["qdrant-client[fastembed]==1.20.0", "fastembed==0.9.1", "numpy>=1.26"]
+train = ["torch>=2.2", "transformers>=4.45", "peft>=0.13", "accelerate>=0.34", "huggingface_hub>=0.25"]
+qlora = ["bitsandbytes>=0.43"]
+demo = ["gradio==6.32.0", "qdrant-client[fastembed]==1.20.0", "fastembed==0.9.1"]
+pdf = ["pypdf>=5.0"]
+dev = ["pytest==8.4.2", "mypy==1.18.2"]
+
+[project.scripts]
+nextlab = "nextlab.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["nextlab*", "nextlab_rag*", "nextlab_scraper*"]
+namespaces = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
