@@ -11,10 +11,14 @@ import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import TYPE_CHECKING, Any, Iterable, Iterator
 
 from .errors import RagConfigError, RagError
 from .indexing import EMBEDDING_MODEL, search_corpus
+
+if TYPE_CHECKING:
+    from nextlab.rag.interfaces import PromptBuilder
+    from .chat import ChatBackend
 
 ABSTENTION_TEXT = "The corpus did not establish an answer from the retrieved excerpts."
 NOT_FOUND_TEXT = "NOT FOUND"
@@ -108,7 +112,8 @@ class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
 def _overall_deadline(timeout: float) -> Iterator[None]:
     """Interrupt a blocking urllib request at its wall-clock deadline on the CLI thread."""
     if threading.current_thread() is not threading.main_thread():
-        raise RagError("overall chat timeout enforcement requires the main thread")
+        yield
+        return
     old_handler = signal.getsignal(signal.SIGALRM)
     old_timer = signal.getitimer(signal.ITIMER_REAL)
     if old_timer[0] or old_timer[1] or old_handler not in (signal.SIG_DFL, signal.SIG_IGN):
@@ -153,6 +158,9 @@ def chat_completion(
     model: str,
     api_key: str | None = None,
     timeout: float = 45.0,
+    temperature: float = 0,
+    top_p: float | None = None,
+    max_tokens: int | None = None,
 ) -> str:
     """Call a chat-completions endpoint without forwarding credentials cross-origin."""
     if timeout <= 0 or timeout > 180:
@@ -162,7 +170,12 @@ def chat_completion(
     if parsed.username or parsed.password or parsed.fragment:
         raise RagConfigError("chat base URL must not contain credentials or a fragment")
     endpoint = base_url.rstrip("/") + "/chat/completions"
-    payload = json.dumps({"model": model, "messages": messages, "temperature": 0}).encode("utf-8")
+    body = {"model": model, "messages": messages, "temperature": temperature}
+    if top_p is not None:
+        body["top_p"] = top_p
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
+    payload = json.dumps(body).encode("utf-8")
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -475,10 +488,26 @@ def _prompt(question: str, sources: list[dict[str, Any]]) -> list[dict[str, str]
     ]
 
 
+def _natural_prompt(question: str, sources: list[dict[str, Any]]) -> list[dict[str, str]]:
+    from .chat import build_rag_messages
+
+    return build_rag_messages(question, sources, [], rag_style="natural")
+
+
+_PROMPT_BUILDERS: dict[str, PromptBuilder] = {
+    "qwen": _qwen_prompt,
+    "compact": _compact_prompt,
+    "json": _prompt,
+    "natural": _natural_prompt,
+}
+PROMPT_STYLES = tuple(_PROMPT_BUILDERS)
+
+
 def ask(
     question: str,
     repo_root: Path | str,
     *,
+    dataset_dir: Path | str | None = None,
     rag_dir: Path | str | None = None,
     model_name: str = EMBEDDING_MODEL,
     embedder: Any | None = None,
@@ -490,20 +519,29 @@ def ask(
     prompt_style: str = "qwen",
     clean: bool | None = None,
     timeout: float = 45.0,
+    retrieval_mode: str = "hybrid",
+    reranker: Any | None = None,
+    backend: ChatBackend | None = None,
+    retrieved_hits: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Retrieve excerpts, abstain with no hits, and ask an explicit endpoint to judge support."""
-    hits = search_corpus(
-        question,
-        repo_root,
-        rag_dir=rag_dir,
-        model_name=model_name,
-        embedder=embedder,
-        limit=limit,
-        rerank=rerank,
-    )
+    hits = retrieved_hits
+    if hits is None:
+        hits = search_corpus(
+            question,
+            repo_root,
+            dataset_dir=dataset_dir,
+            rag_dir=rag_dir,
+            model_name=model_name,
+            embedder=embedder,
+            limit=limit,
+            rerank=rerank,
+            retrieval_mode=retrieval_mode,
+            reranker=reranker,
+        )
     sources = _source_records(hits)
     if not hits:
-        return {
+        result = {
             "answer": ABSTENTION_TEXT,
             "raw_answer": None,
             "abstained": True,
@@ -516,30 +554,71 @@ def ask(
             },
             "model": None,
         }
+        if prompt_style == "natural":
+            result.update(
+                cleaned_answer=None, cleaned=False, refusal_check="no_sources", prompt_style=prompt_style,
+            )
+        return result
 
-    base_url = chat_base_url or os.environ.get("NEXTLAB_RAG_BASE_URL")
-    chat_model = chat_model or os.environ.get("NEXTLAB_RAG_MODEL")
-    api_key = api_key if api_key is not None else os.environ.get("NEXTLAB_RAG_API_KEY")
-    if not base_url or not chat_model:
-        raise RagConfigError(
-            "answer generation needs NEXTLAB_RAG_BASE_URL and NEXTLAB_RAG_MODEL, or pass --base-url and --model"
-        )
-    if prompt_style not in {"qwen", "compact", "json"}:
-        raise RagConfigError("prompt_style must be 'qwen', 'compact', or 'json'")
+    if backend is None:
+        base_url = chat_base_url or os.environ.get("NEXTLAB_RAG_BASE_URL")
+        chat_model = chat_model or os.environ.get("NEXTLAB_RAG_MODEL")
+        api_key = api_key if api_key is not None else os.environ.get("NEXTLAB_RAG_API_KEY")
+        if not base_url or not chat_model:
+            raise RagConfigError(
+                "answer generation needs NEXTLAB_RAG_BASE_URL and NEXTLAB_RAG_MODEL, or pass --base-url and --model"
+            )
+    if prompt_style not in _PROMPT_BUILDERS:
+        raise RagConfigError("prompt_style must be 'qwen', 'compact', 'json', or 'natural'")
     if prompt_style == "qwen":
         sources = _select_diverse_sources(sources, 5)
-        messages = _qwen_prompt(question, sources)
-    elif prompt_style == "compact":
-        messages = _compact_prompt(question, sources)
+    messages = _PROMPT_BUILDERS[prompt_style](question, sources)
+    natural = prompt_style == "natural"
+    if natural:
+        from .chat import (
+            NATURAL_REFUSAL_TEXT,
+            RAG_NATURAL_MAX_TOKENS,
+            RAG_NATURAL_TEMPERATURE,
+            RAG_NATURAL_TOP_P,
+            finalize_rag_answer,
+        )
+
+        sampling = {
+            "temperature": RAG_NATURAL_TEMPERATURE,
+            "top_p": RAG_NATURAL_TOP_P,
+            "max_tokens": RAG_NATURAL_MAX_TOKENS,
+        }
     else:
-        messages = _prompt(question, sources)
-    generated = chat_completion(
-        messages,
-        base_url=base_url,
-        model=chat_model,
-        api_key=api_key,
-        timeout=timeout,
-    )
+        sampling = {"temperature": 0.0, "top_p": 1.0, "max_tokens": 160}
+    if backend is not None:
+        generated = backend.generate(messages, **sampling)
+        model_label = getattr(backend, "model", None) or getattr(backend, "name", "custom")
+    else:
+        generated = chat_completion(
+            messages, base_url=base_url, model=chat_model, api_key=api_key, timeout=timeout,
+            **(sampling if natural else {}),
+        )
+        model_label = chat_model
+    if natural:
+        cleaned, _, abstained, validation = finalize_rag_answer(generated, question, sources, rag_style="natural")
+        final = cleaned
+        refusal_check = validation.get("method") if abstained else None
+        if not validation["valid"]:
+            final = NATURAL_REFUSAL_TEXT
+            abstained = True
+            refusal_check = refusal_check or "citation_check"
+        return {
+            "answer": final,
+            "raw_answer": generated,
+            "cleaned_answer": cleaned,
+            "cleaned": cleaned != generated,
+            "abstained": abstained,
+            "refusal_check": refusal_check,
+            "sources": sources,
+            "citation_validation": validation,
+            "model": model_label,
+            "prompt_style": prompt_style,
+        }
     should_clean = prompt_style in {"qwen", "compact"} if clean is None else clean
     cleaned = generated
     changed = False
@@ -567,7 +646,7 @@ def ask(
         "refusal_check": refusal_check,
         "sources": sources,
         "citation_validation": citation_validation,
-        "model": chat_model,
+        "model": model_label,
         "prompt_style": prompt_style,
     }
     if not citation_validation["valid"]:

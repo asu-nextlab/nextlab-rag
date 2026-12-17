@@ -56,6 +56,7 @@ DEFAULT_RERANK_MODEL = "BAAI/bge-reranker-base"
 DEFAULT_LLAMA_PORT = 8081
 VALID_MODES: tuple[str, ...] = ("auto", "rag", "chat")
 VALID_RAG_STYLES: tuple[str, ...] = ("natural", "terse")
+_RETRIEVAL_THRESHOLDS = {"hybrid": (0.42, 0.30), "dense": (0.55, 0.45), "bm25": (3.0, 1.5)}
 NATURAL_REFUSAL_TEXT = "The provided Next Lab sources do not contain that information."
 
 CHAT_TEMPERATURE = 0.6
@@ -461,10 +462,12 @@ def decide_route(
     *,
     mode: str = "auto",
     retriever: Callable[[str], list[dict[str, Any]]] | None = None,
+    retrieval_mode: str = "hybrid",
 ) -> RouteDecision:
     """Route one turn to general chat or grounded Next Lab RAG."""
     if mode not in VALID_MODES:
         raise ValueError(f"mode must be one of {VALID_MODES}")
+    indexing_mod._validate_retrieval_mode(retrieval_mode)
     current = " ".join(str(question or "").split())
     if mode == "chat":
         return RouteDecision("chat", "forced_chat")
@@ -499,7 +502,8 @@ def decide_route(
         top = hits[0] if hits else None
         ratio, overlap = _overlap_ratio(current, _hit_text(top))
         score = _hit_score(top)
-        if score >= 0.42 or (score >= 0.30 and overlap >= 2 and ratio >= 0.40):
+        high, low = _RETRIEVAL_THRESHOLDS[retrieval_mode]
+        if score >= high or (score >= low and overlap >= 2 and ratio >= 0.40):
             return RouteDecision("rag", "retrieval_gate", retrieval_query=query, hits=hits)
         return RouteDecision("chat", "below_retrieval_gate")
 
@@ -837,7 +841,7 @@ def _iter_sse_contents(response: Any, deadline: float) -> Iterator[str]:
             continue
         error = event.get("error")
         if isinstance(error, dict) and isinstance(error.get("message"), str):
-            raise RagError(f"chat endpoint stream returned an error: {error['message']}")
+            raise RagError("chat endpoint stream returned an error")
         choices = event.get("choices")
         if not isinstance(choices, list) or not choices:
             continue
@@ -1328,7 +1332,7 @@ class LocalCrossEncoderReranker:
     """Lazy local cross-encoder reranker that never loads the int8 v2 model."""
 
     def __init__(self, model_name: str = DEFAULT_RERANK_MODEL, *, device: str = "auto") -> None:
-        if "v2-m3-int8" in model_name:
+        if "v2-m3-int8" in model_name.casefold():
             raise RagConfigError("the int8 bge-reranker-v2-m3 model must not be loaded")
         self.model_name = model_name
         self.device = device
@@ -1451,24 +1455,30 @@ class NextLabAssistant:
         repo_root: Path | str,
         backend: ChatBackend,
         *,
+        dataset_dir: Path | str | None = None,
         rag_dir: Path | str | None = None,
         embedding_model: str = EMBEDDING_MODEL,
+        retrieval_mode: str = "hybrid",
         mode: str = "auto",
         rag_style: str = "natural",
         top_k: int = 5,
         candidate_limit: int | None = None,
+        rerank_limit: int | None = None,
         rerank: bool = False,
         rerank_model: str = DEFAULT_RERANK_MODEL,
         rerank_device: str = "auto",
         max_history_turns: int = 6,
         embedder: Any | None = None,
+        embedder_factory: Callable[[], Any] | None = None,
         reranker: Any | None = None,
+        reranker_factory: Callable[[], Any] | None = None,
         search_fn: Callable[..., list[dict[str, Any]]] | None = None,
     ) -> None:
         if mode not in VALID_MODES:
             raise ValueError(f"mode must be one of {VALID_MODES}")
         if rag_style not in VALID_RAG_STYLES:
             raise ValueError(f"rag_style must be one of {VALID_RAG_STYLES}")
+        indexing_mod._validate_retrieval_mode(retrieval_mode)
         if top_k < 1 or top_k > 50:
             raise ValueError("top_k must be between 1 and 50")
         effective_candidate_limit = max(20, int(top_k)) if candidate_limit is None else int(candidate_limit)
@@ -1477,19 +1487,25 @@ class NextLabAssistant:
         if max_history_turns < 0:
             raise ValueError("max_history_turns must not be negative")
         self.repo_root = Path(repo_root).resolve()
+        self._explicit_dataset_dir = Path(dataset_dir).resolve() if dataset_dir is not None else None
+        self.dataset_dir = self._explicit_dataset_dir or (self.repo_root / "dataset")
         self.backend = backend
         self.rag_dir = Path(rag_dir).resolve() if rag_dir else self.repo_root / ".rag"
         self.embedding_model = embedding_model
+        self.retrieval_mode = retrieval_mode
         self.mode = mode
         self.rag_style = rag_style
         self.top_k = int(top_k)
         self.candidate_limit = effective_candidate_limit
+        self.rerank_limit = rerank_limit
         self.rerank = bool(rerank)
         self.rerank_model = rerank_model
         self.rerank_device = rerank_device
         self.max_history_turns = int(max_history_turns)
         self._embedder = embedder
+        self._embedder_factory = embedder_factory
         self._reranker = reranker
+        self._reranker_factory = reranker_factory
         self._search_fn = search_fn
         self.history: list[ChatTurn] = []
         self.last_response: ChatResponse | None = None
@@ -1517,11 +1533,17 @@ class NextLabAssistant:
             if warm_search_index is None:
                 self._embedder_instance()
             else:
+                options = {}
+                if self._explicit_dataset_dir is not None:
+                    options["dataset_dir"] = self._explicit_dataset_dir
+                if self.retrieval_mode != "hybrid":
+                    options["retrieval_mode"] = self.retrieval_mode
                 self._embedder = warm_search_index(
                     self.repo_root,
                     rag_dir=self.rag_dir,
                     model_name=self.embedding_model,
-                    embedder=self._embedder,
+                    embedder=self._embedder_instance() if self._embedder_factory else self._embedder,
+                    **options,
                 )
         if warmup_reranker:
             reranker = self._reranker_instance()
@@ -1530,7 +1552,10 @@ class NextLabAssistant:
 
     def _embedder_instance(self) -> Any:
         if self._embedder is None:
-            self._embedder = _load_embedder(self.embedding_model, self.rag_dir / "cache")
+            if self._embedder_factory is not None:
+                self._embedder = self._embedder_factory()
+            else:
+                self._embedder = _load_embedder(self.embedding_model, self.rag_dir / "cache")
         return self._embedder
 
     def _retrieve(
@@ -1542,16 +1567,19 @@ class NextLabAssistant:
     ) -> list[dict[str, Any]]:
         if self._search_fn is not None:
             return list(self._search_fn(query) or [])
+        options = {"dataset_dir": self._explicit_dataset_dir} if self._explicit_dataset_dir is not None else {}
         return search_corpus(
             query,
             self.repo_root,
             rag_dir=self.rag_dir,
             model_name=self.embedding_model,
+            retrieval_mode=self.retrieval_mode,
             embedder=self._embedder_instance(),
-            limit=limit,
+            limit=min(50, limit),
             candidate_limit=max(self.candidate_limit, limit),
             rerank=False,
             max_per_doc=max_per_doc,
+            **options,
         )
 
     def _gate(self, query: str) -> list[dict[str, Any]]:
@@ -1562,9 +1590,10 @@ class NextLabAssistant:
 
     def _reranker_instance(self) -> Any:
         if self._reranker is None:
-            self._reranker = LocalCrossEncoderReranker(
-                self.rerank_model, device=self.rerank_device
-            )
+            if self._reranker_factory is not None:
+                self._reranker = self._reranker_factory()
+            else:
+                self._reranker = LocalCrossEncoderReranker(self.rerank_model, device=self.rerank_device)
         return self._reranker
 
     def _apply_rerank(self, sources: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
@@ -1597,7 +1626,7 @@ class NextLabAssistant:
             return []
         sources = _source_records(hits)
         if rerank and sources:
-            sources = self._apply_rerank(sources, query)
+            sources = self._apply_rerank(sources[:self.rerank_limit], query)
         selected = _select_diverse_sources(sources, limit=self.top_k, max_per_doc=2)
         for index, source in enumerate(selected, 1):
             source["id"] = f"S{index}"
@@ -1654,6 +1683,7 @@ class NextLabAssistant:
             self.history,
             mode=active_mode,
             retriever=self._gate if active_mode == "auto" else None,
+            retrieval_mode=self.retrieval_mode,
         )
         retrieval_query = decision.retrieval_query
         sources: list[dict[str, Any]] = []
@@ -1664,7 +1694,7 @@ class NextLabAssistant:
             if hits is None or use_rerank:
                 hits = self._retrieve(
                     retrieval_query,
-                    limit=self.candidate_limit if use_rerank else max(self.top_k * 3, 15),
+                    limit=self.candidate_limit if use_rerank else min(50, max(self.top_k * 3, 15)),
                     max_per_doc=0 if use_rerank else 2,
                 )
             sources = self._prepare_sources(hits, retrieval_query, rerank=use_rerank)

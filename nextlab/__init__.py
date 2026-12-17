@@ -5,10 +5,11 @@ from importlib import import_module
 from .config import ConfigError
 
 __version__ = "0.2.0"
-__all__ = ["__version__", "ConfigError", "DataPipeline"]
+__all__ = ["__version__", "ConfigError", "DataPipeline", "RagPipeline"]
 
 _PIPELINES = {
     "DataPipeline": ".data.pipeline",
+    "RagPipeline": ".rag.pipeline",
 }
 
 
