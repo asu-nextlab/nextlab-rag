@@ -5,18 +5,20 @@ import hashlib
 import json
 import math
 import os
+import pickle
 import re
 import resource
 import signal
 import shutil
 import socket
+import sqlite3
 import tempfile
 import threading
 import time
 import uuid
 import zlib
 from collections import Counter
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -81,6 +83,14 @@ class Corpus:
 
 
 _VALIDATED_INDEX_CACHE: dict[tuple[Any, ...], tuple[Path, dict[str, Any], Corpus]] = {}
+_PassageKey = tuple[str, str, int, int, str, tuple[str, ...]]
+
+
+@dataclass(frozen=True)
+class _IndexUpdate:
+    previous_count: int
+    vectors: dict[_PassageKey, np.ndarray]
+    rebuild_reason: str | None = None
 
 
 class CheckpointTimeoutError(RagError):
@@ -325,6 +335,14 @@ def _model_artifact_identity(model_name: str, embedder: Any) -> dict[str, Any]:
     raise RagError("the loaded embedding model does not expose an immutable artifact identity")
 
 
+def _passage_limits() -> dict[str, int]:
+    return {
+        "max_tokens": MAX_PASSAGE_TOKENS,
+        "max_chars": MAX_PASSAGE_CHARS,
+        "overlap_chars": PASSAGE_OVERLAP_CHARS,
+    }
+
+
 def _signature(
     file_hashes: dict[str, str],
     model_name: str,
@@ -341,11 +359,7 @@ def _signature(
         "model_artifact_identity": model_artifact_identity,
         "qdrant_client_version": qdrant_version,
         "fastembed_version": fastembed_version,
-        "passage_limits": {
-            "max_tokens": MAX_PASSAGE_TOKENS,
-            "max_chars": MAX_PASSAGE_CHARS,
-            "overlap_chars": PASSAGE_OVERLAP_CHARS,
-        },
+        "passage_limits": _passage_limits(),
     }
     return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -445,7 +459,7 @@ def _current(rag_dir: Path) -> tuple[Path, dict[str, Any]] | None:
 
 
 @contextmanager
-def _index_lock(rag_dir: Path) -> Iterator[None]:
+def _index_lock(rag_dir: Path, *, record_owner: bool = True) -> Iterator[None]:
     rag_dir.mkdir(parents=True, exist_ok=True)
     lock_path = rag_dir / "index.lock"
     with lock_path.open("a+", encoding="utf-8") as stream:
@@ -453,10 +467,11 @@ def _index_lock(rag_dir: Path) -> Iterator[None]:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RagError("another RAG command is already using local Qdrant storage") from exc
-        stream.seek(0)
-        stream.truncate()
-        stream.write(json.dumps({"pid": os.getpid()}))
-        stream.flush()
+        if record_owner:
+            stream.seek(0)
+            stream.truncate()
+            stream.write(json.dumps({"pid": os.getpid()}))
+            stream.flush()
         try:
             yield
         finally:
@@ -527,6 +542,22 @@ def _payloads(corpus: Corpus, token_count: Callable[[str], int]) -> Iterator[tup
 
 def _count_passages(corpus: Corpus, token_count: Callable[[str], int]) -> int:
     return sum(1 for _ in _payloads(corpus, token_count))
+
+
+def _passage_key(payload: dict[str, Any]) -> _PassageKey:
+    chunk_id = payload["chunk_id"]
+    doc_id = payload["doc_id"]
+    start = payload["passage_start_char"]
+    end = payload["passage_end_char"]
+    text = payload[TEXT_FIELD]
+    corrections = payload["review_correction_ids"]
+    if (
+        not all(isinstance(value, str) and value for value in (chunk_id, doc_id, text))
+        or type(start) is not int or type(end) is not int or not 0 <= start < end
+        or not isinstance(corrections, list) or not all(isinstance(value, str) for value in corrections)
+    ):
+        raise IndexNotReadyError("an active passage has invalid reuse fields")
+    return chunk_id, doc_id, start, end, text, tuple(corrections)
 
 
 def _checkpoint_points_match(
@@ -616,21 +647,29 @@ def index_corpus(
     checkpoint_timeout_seconds: float = CHECKPOINT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Build or resume a staged local index and atomically publish its manifest."""
-    if batch_size < 1 or batch_size > 128:
-        raise ValueError("batch_size must be between 1 and 128")
-    started = time.monotonic()
-    with _checkpoint_watchdog(checkpoint_timeout_seconds) as reset_checkpoint_timer:
-        _sd_notify("READY=1\nWATCHDOG=1")
-        return _index_corpus(
-            repo_root,
-            dataset_dir=dataset_dir,
-            rag_dir=rag_dir,
-            model_name=model_name,
-            embedder=embedder,
-            batch_size=batch_size,
-            started=started,
-            reset_checkpoint_timer=reset_checkpoint_timer,
-        )
+    return _index_corpus(
+        repo_root, dataset_dir=dataset_dir, rag_dir=rag_dir, model_name=model_name,
+        embedder=embedder, batch_size=batch_size, checkpoint_timeout_seconds=checkpoint_timeout_seconds,
+    )
+
+
+def update_index(
+    repo_root: Path | str,
+    *,
+    dataset_dir: Path | str | None = None,
+    rag_dir: Path | str | None = None,
+    model_name: str = EMBEDDING_MODEL,
+    embedder: Any | None = None,
+    batch_size: int = EMBED_BATCH_SIZE,
+    checkpoint_timeout_seconds: float = CHECKPOINT_TIMEOUT_SECONDS,
+    force_rebuild: bool = False,
+) -> dict[str, Any]:
+    """Publish an updated index, reusing dense vectors from a compatible generation."""
+    return _index_corpus(
+        repo_root, dataset_dir=dataset_dir, rag_dir=rag_dir, model_name=model_name,
+        embedder=embedder, batch_size=batch_size, checkpoint_timeout_seconds=checkpoint_timeout_seconds,
+        incremental=True, force_rebuild=force_rebuild,
+    )
 
 
 def _index_corpus(
@@ -641,42 +680,42 @@ def _index_corpus(
     model_name: str,
     embedder: Any | None,
     batch_size: int,
-    started: float,
-    reset_checkpoint_timer: Callable[[], None],
+    checkpoint_timeout_seconds: float,
+    incremental: bool = False,
+    force_rebuild: bool = False,
 ) -> dict[str, Any]:
+    if batch_size < 1 or batch_size > 128:
+        raise ValueError("batch_size must be between 1 and 128")
+    started = time.monotonic()
     root = Path(repo_root).resolve()
     dataset = Path(dataset_dir).resolve() if dataset_dir else root / "dataset"
     storage = Path(rag_dir).resolve() if rag_dir else root / ".rag"
-    storage.mkdir(parents=True, exist_ok=True)
     progress_path = storage / "progress.jsonl"
-    _record_progress(progress_path, started=started, completed=0, total=None, model_stage="startup")
-    corpus = _load_corpus(dataset)
-    _record_progress(progress_path, started=started, completed=0, total=None, model_stage="corpus_loaded")
-    qdrant_version = version("qdrant-client")
-    metadata = None
-    if embedder is not None or not model_name.startswith("hashing:"):
-        metadata = _resolve_model_metadata(model_name, embedder)
-    fingerprint = _corpus_fingerprint(corpus.file_hashes)
+    with _checkpoint_watchdog(checkpoint_timeout_seconds) as reset_checkpoint_timer, ExitStack() as stack:
+        _sd_notify("READY=1\nWATCHDOG=1")
+        if incremental:
+            stack.enter_context(_index_lock(storage, record_owner=False))
+        else:
+            _record_progress(progress_path, started=started, completed=0, total=None, model_stage="startup")
+        corpus = _load_corpus(dataset)
+        if not incremental:
+            _record_progress(progress_path, started=started, completed=0, total=None, model_stage="corpus_loaded")
+        qdrant_version = version("qdrant-client")
+        metadata = None
+        if embedder is not None or not model_name.startswith("hashing:"):
+            metadata = _resolve_model_metadata(model_name, embedder)
+        fingerprint = _corpus_fingerprint(corpus.file_hashes)
 
-    with _index_lock(storage):
+        if not incremental:
+            stack.enter_context(_index_lock(storage))
         if embedder is None:
-            _record_progress(
-                progress_path,
-                started=started,
-                completed=0,
-                total=None,
-                model_stage="model_loading",
-            )
+            if not incremental:
+                _record_progress(progress_path, started=started, completed=0, total=None, model_stage="model_loading")
             embedder = _load_embedder(model_name, storage / "cache")
         fastembed_version, registry_hash = metadata or _resolve_model_metadata(model_name, embedder)
         model_artifact_identity = _model_artifact_identity(model_name, embedder)
-        _record_progress(
-            progress_path,
-            started=started,
-            completed=0,
-            total=None,
-            model_stage="model_ready",
-        )
+        if not incremental:
+            _record_progress(progress_path, started=started, completed=0, total=None, model_stage="model_ready")
         signature = _signature(
             corpus.file_hashes,
             model_name,
@@ -685,175 +724,261 @@ def _index_corpus(
             registry_hash,
             model_artifact_identity,
         )
-        active = _current(storage)
-        if active:
-            active_dir, active_manifest = active
-            if _manifest_matches(active_manifest, signature=signature, model_name=model_name, file_hashes=corpus.file_hashes):
-                client = QdrantClient(path=str(active_dir / "qdrant"))
-                try:
-                    if _collection_count(client) == active_manifest.get("passage_count"):
-                        _record_progress(
-                            progress_path,
-                            started=started,
-                            completed=int(active_manifest["passage_count"]),
-                            total=int(active_manifest["passage_count"]),
-                            model_stage="already_complete",
-                        )
-                        return active_manifest
-                finally:
-                    client.close()
-
-        stage = storage / "staging"
-        stage_manifest_path = stage / "manifest.json"
-        stage_manifest = _read_json(stage_manifest_path) if stage_manifest_path.exists() else None
-        if (
-            not stage_manifest
-            or stage_manifest.get("schema_version") != SCHEMA_VERSION
-            or stage_manifest.get("signature") != signature
-            or stage_manifest.get("model_artifact_identity") != model_artifact_identity
-            or stage_manifest.get("status") not in {"building", "complete"}
-        ):
-            if stage.exists():
-                shutil.rmtree(stage)
-            stage.mkdir(parents=True)
-            stage_manifest = {
-                "schema_version": SCHEMA_VERSION,
-                "status": "building",
-                "signature": signature,
-                "corpus_fingerprint": fingerprint,
-                "corpus_files": corpus.file_hashes,
-                "qdrant_client_version": qdrant_version,
-                "fastembed_version": fastembed_version,
-                "model_registry_sha256": registry_hash,
-                "model_artifact_identity": model_artifact_identity,
-                "embedding_model": model_name,
-                "dense_dimension": int(getattr(embedder, "embedding_size", 384)),
-                "document_count": len(corpus.documents),
-                "chunk_count": len(corpus.chunks),
-                "passage_count": 0,
-                "completed_passages": 0,
-                "passage_limits": {
-                    "max_tokens": MAX_PASSAGE_TOKENS,
-                    "max_chars": MAX_PASSAGE_CHARS,
-                    "overlap_chars": PASSAGE_OVERLAP_CHARS,
-                },
-            }
-            _atomic_json(stage_manifest_path, stage_manifest)
-
-        token_count = lambda value: int(embedder.token_count(value))
-        passage_count = _count_passages(corpus, token_count)
-        _record_progress(
-            progress_path,
-            started=started,
-            completed=int(stage_manifest.get("completed_passages", 0)),
-            total=passage_count,
-            model_stage="passage_preparation_complete",
+        manifest = {
+            "schema_version": SCHEMA_VERSION,
+            "status": "building",
+            "signature": signature,
+            "corpus_fingerprint": fingerprint,
+            "corpus_files": corpus.file_hashes,
+            "qdrant_client_version": qdrant_version,
+            "fastembed_version": fastembed_version,
+            "model_registry_sha256": registry_hash,
+            "model_artifact_identity": model_artifact_identity,
+            "embedding_model": model_name,
+            "dense_dimension": int(getattr(embedder, "embedding_size", 384)),
+            "document_count": len(corpus.documents),
+            "chunk_count": len(corpus.chunks),
+            "passage_count": 0,
+            "completed_passages": 0,
+            "passage_limits": _passage_limits(),
+        }
+        update = None
+        if incremental:
+            update, unchanged = _plan_index_update(storage, manifest, force_rebuild)
+            if unchanged is not None:
+                count = update.previous_count
+                return {**unchanged, **_update_summary(update, count, count, changed=False)}
+        else:
+            active = _current(storage)
+            if active:
+                active_dir, active_manifest = active
+                if _manifest_matches(
+                    active_manifest, signature=signature, model_name=model_name, file_hashes=corpus.file_hashes,
+                ):
+                    with closing(QdrantClient(path=str(active_dir / "qdrant"))) as client:
+                        if _collection_count(client) == active_manifest.get("passage_count"):
+                            count = int(active_manifest["passage_count"])
+                            _record_progress(
+                                progress_path, started=started, completed=count, total=count,
+                                model_stage="already_complete",
+                            )
+                            return active_manifest
+        return _build_generation(
+            storage, manifest, corpus, embedder, batch_size, started, reset_checkpoint_timer, update,
         )
-        dimension = int(getattr(embedder, "embedding_size", 384))
-        if stage_manifest.get("passage_count") not in (0, passage_count):
-            raise IndexNotReadyError("the staged index passage count does not match this corpus")
-        stage_manifest["passage_count"] = passage_count
-        stage_manifest["dense_dimension"] = dimension
+
+
+def _plan_index_update(
+    storage: Path, manifest: dict[str, Any], force_rebuild: bool,
+) -> tuple[_IndexUpdate, dict[str, Any] | None]:
+    try:
+        active = _current(storage)
+    except CheckpointTimeoutError:
+        raise
+    except (OSError, ValueError, RagError):
+        reason = "forced" if force_rebuild else "active_manifest_unreadable"
+        return _IndexUpdate(0, {}, reason), None
+
+    active_dir, active_manifest = active if active else (None, {})
+    count = active_manifest.get("passage_count")
+    valid_count = type(count) is int and count >= 0
+    previous_count = count if valid_count else 0
+    if force_rebuild:
+        return _IndexUpdate(previous_count, {}, "forced"), None
+    if active_dir is None:
+        return _IndexUpdate(0, {}, "no_active_generation"), None
+    if not valid_count:
+        return _IndexUpdate(0, {}, "invalid_passage_count"), None
+    if active_manifest.get("status") != "complete":
+        return _IndexUpdate(previous_count, {}, "active_generation_incomplete"), None
+    for field in (
+        "schema_version", "embedding_model", "model_artifact_identity", "model_registry_sha256",
+        "fastembed_version", "qdrant_client_version", "dense_dimension", "passage_limits",
+    ):
+        if active_manifest.get(field) != manifest[field]:
+            return _IndexUpdate(previous_count, {}, f"{field}_changed"), None
+
+    try:
+        if _stored_passage_count(active_dir, manifest["dense_dimension"]) != previous_count:
+            return _IndexUpdate(previous_count, {}, "active_passage_count_mismatch"), None
+        if _manifest_matches(
+            active_manifest, signature=manifest["signature"], model_name=manifest["embedding_model"],
+            file_hashes=manifest["corpus_files"],
+        ):
+            return _IndexUpdate(previous_count, {}), active_manifest
+        vectors = _load_reusable_vectors(active_dir, active_manifest)
+    except CheckpointTimeoutError:
+        raise
+    except (
+        OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError, ImportError,
+        sqlite3.Error, EOFError, pickle.UnpicklingError,
+    ):
+        return _IndexUpdate(previous_count, {}, "active_collection_unreadable"), None
+    return _IndexUpdate(previous_count, vectors), None
+
+
+def _update_summary(update: _IndexUpdate, passage_count: int, reused: int, *, changed: bool) -> dict[str, Any]:
+    return {
+        "mode": "incremental" if update.rebuild_reason is None else "full_rebuild",
+        "reused_passages": reused,
+        "embedded_passages": passage_count - reused,
+        "removed_passages": update.previous_count - reused,
+        "changed": changed,
+        "rebuild_reason": update.rebuild_reason,
+    }
+
+
+def _build_generation(
+    storage: Path,
+    manifest: dict[str, Any],
+    corpus: Corpus,
+    embedder: Any,
+    batch_size: int,
+    started: float,
+    reset_checkpoint_timer: Callable[[], None],
+    update: _IndexUpdate | None,
+) -> dict[str, Any]:
+    progress_path = storage / "progress.jsonl"
+    stage = storage / "staging"
+    stage_manifest_path = stage / "manifest.json"
+    stage_manifest = _read_json(stage_manifest_path) if update is None else None
+    if (
+        not stage_manifest
+        or stage_manifest.get("schema_version") != SCHEMA_VERSION
+        or stage_manifest.get("signature") != manifest["signature"]
+        or stage_manifest.get("model_artifact_identity") != manifest["model_artifact_identity"]
+        or stage_manifest.get("status") not in {"building", "complete"}
+    ):
+        if stage.exists():
+            shutil.rmtree(stage)
+        stage.mkdir(parents=True)
+        stage_manifest = manifest
         _atomic_json(stage_manifest_path, stage_manifest)
 
-        qdrant_path = stage / "qdrant"
-        client = QdrantClient(path=str(qdrant_path))
-        try:
-            if not client.collection_exists(COLLECTION_NAME):
-                client.create_collection(
-                    collection_name=COLLECTION_NAME,
-                    vectors_config={
-                        DENSE_VECTOR_NAME: models.VectorParams(size=dimension, distance=models.Distance.COSINE)
-                    },
-                )
-            _ensure_text_index(client)
+    token_count = lambda value: int(embedder.token_count(value))
+    passage_count = _count_passages(corpus, token_count)
+    _record_progress(
+        progress_path,
+        started=started,
+        completed=int(stage_manifest.get("completed_passages", 0)),
+        total=passage_count,
+        model_stage="passage_preparation_complete",
+    )
+    dimension = manifest["dense_dimension"]
+    if stage_manifest.get("passage_count") not in (0, passage_count):
+        raise IndexNotReadyError("the staged index passage count does not match this corpus")
+    stage_manifest["passage_count"] = passage_count
+    stage_manifest["dense_dimension"] = dimension
+    _atomic_json(stage_manifest_path, stage_manifest)
 
-            completed = int(stage_manifest.get("completed_passages", 0))
-            if completed < 0 or completed > passage_count:
-                raise IndexNotReadyError("the staged index checkpoint is outside the corpus")
-            if not _checkpoint_points_match(client, corpus, token_count, completed):
-                client.delete_collection(COLLECTION_NAME)
-                stage_manifest["completed_passages"] = 0
-                _atomic_json(stage_manifest_path, stage_manifest)
-                completed = 0
-                client.create_collection(
-                    collection_name=COLLECTION_NAME,
-                    vectors_config={
-                        DENSE_VECTOR_NAME: models.VectorParams(size=dimension, distance=models.Distance.COSINE)
-                    },
-                )
-                _ensure_text_index(client)
-                _record_progress(
-                    progress_path,
-                    started=started,
-                    completed=0,
-                    total=passage_count,
-                    model_stage="collection_reset",
-                )
-            # Replay only validated deterministic points beyond the checkpoint.
+    qdrant_path = stage / "qdrant"
+    client = QdrantClient(path=str(qdrant_path))
+    try:
+        if not client.collection_exists(COLLECTION_NAME):
+            client.create_collection(
+                collection_name=COLLECTION_NAME,
+                vectors_config={
+                    DENSE_VECTOR_NAME: models.VectorParams(size=dimension, distance=models.Distance.COSINE)
+                },
+            )
+        _ensure_text_index(client)
 
-            rows = iter(_payloads(corpus, token_count))
-            for _ in range(completed):
-                try:
-                    next(rows)
-                except StopIteration as exc:
-                    raise IndexNotReadyError("the staged checkpoint exceeds deterministic passage output") from exc
-
-            start = completed
-            while batch := list(islice(rows, batch_size)):
-                texts = [payload[TEXT_FIELD] for _, payload in batch]
-                vectors = list(embedder.embed(texts, batch_size=batch_size, parallel=None))
-                if len(vectors) != len(batch):
-                    raise RagError("the embedding model returned a different number of vectors than passages")
-                points = [
-                    models.PointStruct(
-                        id=point_id,
-                        vector={DENSE_VECTOR_NAME: [float(value) for value in vector]},
-                        payload=payload,
-                    )
-                    for (point_id, payload), vector in zip(batch, vectors, strict=True)
-                ]
-                client.upsert(collection_name=COLLECTION_NAME, points=points, wait=True)
-                start += len(batch)
-                stage_manifest["completed_passages"] = start
-                _atomic_json(stage_manifest_path, stage_manifest)
-                reset_checkpoint_timer()
-                _record_progress(
-                    progress_path,
-                    started=started,
-                    completed=start,
-                    total=passage_count,
-                    model_stage="embedding",
-                )
-                _sd_notify("WATCHDOG=1")
-            if start != passage_count:
-                raise IndexNotReadyError("the deterministic passage count changed during indexing")
-            if _collection_count(client) != passage_count:
-                raise IndexNotReadyError("staged Qdrant point count does not match the completed manifest")
-            stage_manifest["status"] = "complete"
-            stage_manifest["completed_passages"] = passage_count
+        completed = int(stage_manifest.get("completed_passages", 0))
+        if completed < 0 or completed > passage_count:
+            raise IndexNotReadyError("the staged index checkpoint is outside the corpus")
+        if update is None and not _checkpoint_points_match(client, corpus, token_count, completed):
+            client.delete_collection(COLLECTION_NAME)
+            stage_manifest["completed_passages"] = 0
             _atomic_json(stage_manifest_path, stage_manifest)
-        finally:
-            client.close()
+            completed = 0
+            client.create_collection(
+                collection_name=COLLECTION_NAME,
+                vectors_config={
+                    DENSE_VECTOR_NAME: models.VectorParams(size=dimension, distance=models.Distance.COSINE)
+                },
+            )
+            _ensure_text_index(client)
+            _record_progress(
+                progress_path,
+                started=started,
+                completed=0,
+                total=passage_count,
+                model_stage="collection_reset",
+            )
+        # Replay only validated deterministic points beyond the checkpoint.
+        rows = iter(_payloads(corpus, token_count))
+        for _ in range(completed):
+            try:
+                next(rows)
+            except StopIteration as exc:
+                raise IndexNotReadyError("the staged checkpoint exceeds deterministic passage output") from exc
 
-        generation = f"{signature[:16]}-{uuid.uuid4().hex[:12]}"
-        indexes = storage / "indexes"
-        indexes.mkdir(parents=True, exist_ok=True)
-        generation_dir = indexes / generation
-        _rebuild_fast_index(stage, stage_manifest)
-        os.replace(stage, generation_dir)
-        _atomic_json(storage / "current.json", {"generation": generation})
-        for old_generation in indexes.iterdir():
-            if old_generation.is_dir() and old_generation.name != generation:
-                shutil.rmtree(old_generation)
-        _record_progress(
-            progress_path,
-            started=started,
-            completed=passage_count,
-            total=passage_count,
-            model_stage="published",
-        )
-        return stage_manifest
+        start = completed
+        reused = 0
+        while batch := list(islice(rows, batch_size)):
+            if update is not None and update.vectors:
+                stored = [update.vectors.get(_passage_key(payload)) for _, payload in batch]
+            else:
+                stored = [None] * len(batch)
+            texts = [payload[TEXT_FIELD] for (_, payload), vector in zip(batch, stored, strict=True) if vector is None]
+            embedded = list(embedder.embed(texts, batch_size=batch_size, parallel=None)) if texts else []
+            if len(embedded) != len(texts):
+                raise RagError("the embedding model returned a different number of vectors than passages")
+            new_vectors = iter(embedded)
+            vectors = [next(new_vectors) if vector is None else vector for vector in stored]
+            reused += len(batch) - len(embedded)
+            points = [
+                models.PointStruct(
+                    id=point_id,
+                    vector={DENSE_VECTOR_NAME: [float(value) for value in vector]},
+                    payload=payload,
+                )
+                for (point_id, payload), vector in zip(batch, vectors, strict=True)
+            ]
+            client.upsert(collection_name=COLLECTION_NAME, points=points, wait=True)
+            start += len(batch)
+            stage_manifest["completed_passages"] = start
+            _atomic_json(stage_manifest_path, stage_manifest)
+            reset_checkpoint_timer()
+            _record_progress(
+                progress_path,
+                started=started,
+                completed=start,
+                total=passage_count,
+                model_stage="embedding",
+            )
+            _sd_notify("WATCHDOG=1")
+        if start != passage_count:
+            raise IndexNotReadyError("the deterministic passage count changed during indexing")
+        if _collection_count(client) != passage_count:
+            raise IndexNotReadyError("staged Qdrant point count does not match the completed manifest")
+        summary = _update_summary(update, passage_count, reused, changed=True) if update else {}
+        if update is not None and update.rebuild_reason is None:
+            stage_manifest["incremental_update"] = summary
+        stage_manifest["status"] = "complete"
+        stage_manifest["completed_passages"] = passage_count
+        _atomic_json(stage_manifest_path, stage_manifest)
+    finally:
+        client.close()
+
+    generation = f"{manifest['signature'][:16]}-{uuid.uuid4().hex[:12]}"
+    indexes = storage / "indexes"
+    indexes.mkdir(parents=True, exist_ok=True)
+    generation_dir = indexes / generation
+    _rebuild_fast_index(stage, stage_manifest, require_sidecar=update is not None)
+    os.replace(stage, generation_dir)
+    _atomic_json(storage / "current.json", {"generation": generation})
+    for old_generation in indexes.iterdir():
+        if old_generation.is_dir() and old_generation.name != generation:
+            shutil.rmtree(old_generation)
+    _record_progress(
+        progress_path,
+        started=started,
+        completed=passage_count,
+        total=passage_count,
+        model_stage="published",
+    )
+    return {**stage_manifest, **summary} if update else stage_manifest
 
 
 def _validate_current_index(
@@ -1054,17 +1179,35 @@ _QdrantStat = tuple[int, int, int]
 _FAST_INDEX_CACHE: dict[tuple[str, str, _QdrantStat], _FastHybridIndex] = {}
 
 
+def _qdrant_database(generation_dir: Path) -> Path:
+    return generation_dir / "qdrant" / "collection" / COLLECTION_NAME / "storage.sqlite"
+
+
+def _stored_passage_count(generation_dir: Path, dimension: int) -> int:
+    # Opening local Qdrant can write lock files and migrate persisted points.
+    metadata = _read_json(generation_dir / "qdrant" / "meta.json")
+    if metadata is None:
+        raise IndexNotReadyError("the active Qdrant metadata is missing")
+    config = models.CreateCollection(**metadata["collections"][COLLECTION_NAME])
+    params = config.vectors.get(DENSE_VECTOR_NAME) if isinstance(config.vectors, dict) else None
+    if params is None or params.size != dimension or params.distance != models.Distance.COSINE:
+        raise IndexNotReadyError("the active Qdrant collection has an incompatible vector configuration")
+    uri = _qdrant_database(generation_dir).as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
+        return connection.execute("SELECT count(*) FROM points").fetchone()[0]
+
+
 def _qdrant_stat(generation_dir: Path) -> _QdrantStat | None:
     try:
-        stat = (generation_dir / "qdrant" / "collection" / COLLECTION_NAME / "storage.sqlite").stat()
+        stat = _qdrant_database(generation_dir).stat()
     except FileNotFoundError:
         return None
     return stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
-def _read_fast_sidecar(
+def _read_fast_sidecar_data(
     generation_dir: Path, manifest: dict[str, Any], qdrant_stat: _QdrantStat | None
-) -> _FastHybridIndex | None:
+) -> tuple[np.ndarray, list[dict[str, Any]]] | None:
     if qdrant_stat is None:
         return None
     try:
@@ -1101,16 +1244,26 @@ def _read_fast_sidecar(
         ):
             return None
         restored = vectors.astype(np.float64)
-        restored += residual
+        np.add(restored, residual, out=restored, where=residual != 0)
         restored.flat[precision_indices] = precision_values
-    except (OSError, ValueError, TypeError, RagError, KeyError, EOFError, BadZipFile, zlib.error):
+    except CheckpointTimeoutError:
+        raise
+    except (OSError, ValueError, TypeError, RuntimeError, KeyError, EOFError, BadZipFile, zlib.error):
         return None
-    return _FastHybridIndex(restored, payloads)
+    return (restored, payloads) if np.isfinite(restored).all() else None
+
+
+def _read_fast_sidecar(
+    generation_dir: Path, manifest: dict[str, Any], qdrant_stat: _QdrantStat | None
+) -> _FastHybridIndex | None:
+    data = _read_fast_sidecar_data(generation_dir, manifest, qdrant_stat)
+    return _FastHybridIndex(*data) if data is not None else None
 
 
 def _write_fast_sidecar(
     generation_dir: Path, manifest: dict[str, Any], vectors: np.ndarray,
     payloads: list[dict[str, Any]], qdrant_stat: _QdrantStat | None,
+    *, required: bool = False,
 ) -> None:
     vectors_path = generation_dir / f"{_FAST_INDEX_FILENAME}.npz"
     temporary = vectors_path.with_suffix(".npz.tmp")
@@ -1138,49 +1291,89 @@ def _write_fast_sidecar(
     except OSError:
         with suppress(OSError):
             temporary.unlink(missing_ok=True)
+        if required:
+            raise
+
+
+@contextmanager
+def _qdrant_copy(qdrant_dir: Path) -> Iterator[QdrantClient]:
+    with tempfile.TemporaryDirectory() as temp_dir:
+        copy_dir = Path(temp_dir) / "qdrant"
+        shutil.copytree(qdrant_dir, copy_dir)
+        copy_dir.chmod(0o700)
+        for path in copy_dir.rglob("*"):
+            path.chmod(0o700 if path.is_dir() else 0o600)
+        with closing(QdrantClient(path=str(copy_dir))) as client:
+            yield client
+
+
+def _read_qdrant_passages(
+    client: QdrantClient, manifest: dict[str, Any],
+) -> tuple[np.ndarray, list[dict[str, Any]]]:
+    count = _collection_count(client)
+    if count != manifest.get("passage_count"):
+        raise IndexNotReadyError("the active collection is partial or contains stale points; run index")
+    dimension = manifest["dense_dimension"]
+    vectors = np.empty((count, dimension), dtype=np.float64)
+    payloads: list[dict[str, Any]] = [{}] * count
+    local = client._client
+    assert isinstance(local, QdrantLocal)
+    # Scroll returns point ID order. Qdrant scores in its persisted row order.
+    row_indices = local.collections[COLLECTION_NAME].ids
+    offset = None
+    while count:
+        points, offset = client.scroll(
+            collection_name=COLLECTION_NAME, limit=1024, offset=offset, with_payload=True, with_vectors=True,
+        )
+        for point in points:
+            vector = point.vector.get(DENSE_VECTOR_NAME) if isinstance(point.vector, dict) else None
+            if not isinstance(vector, list) or len(vector) != dimension:
+                raise IndexNotReadyError("an active passage is missing its dense vector; run index")
+            row = row_indices[point.id]
+            vectors[row] = vector
+            payloads[row] = point.payload or {}
+        if offset is None:
+            break
+    return vectors, payloads
+
+
+def _reusable_vectors(vectors: np.ndarray, payloads: list[dict[str, Any]]) -> dict[_PassageKey, np.ndarray]:
+    result = {_passage_key(payload): vector for payload, vector in zip(payloads, vectors, strict=True)}
+    if len(result) != len(payloads):
+        raise IndexNotReadyError("the active collection has duplicate passages")
+    return result
+
+
+def _load_reusable_vectors(generation_dir: Path, manifest: dict[str, Any]) -> dict[_PassageKey, np.ndarray]:
+    data = _read_fast_sidecar_data(generation_dir, manifest, _qdrant_stat(generation_dir))
+    if data is not None:
+        try:
+            return _reusable_vectors(*data)
+        except (KeyError, IndexNotReadyError):
+            pass
+    # Use a copy so Qdrant can open its writable lock without changing the active generation.
+    with _qdrant_copy(generation_dir / "qdrant") as client:
+        vectors, payloads = _read_qdrant_passages(client, manifest)
+    if not np.isfinite(vectors).all():
+        raise IndexNotReadyError("an active passage contains a non-finite dense vector")
+    return _reusable_vectors(vectors, payloads)
 
 
 def _rebuild_fast_index(
-    generation_dir: Path, manifest: dict[str, Any]
+    generation_dir: Path, manifest: dict[str, Any], *, require_sidecar: bool = False,
 ) -> tuple[_FastHybridIndex, _QdrantStat | None]:
     qdrant_dir = generation_dir / "qdrant"
-    with ExitStack() as stack:
-        try:
-            client = QdrantClient(path=str(qdrant_dir))
-        except OSError:
-            # Local Qdrant needs a writable lock even when the collection is only read.
-            copy_dir = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "qdrant"
-            shutil.copytree(qdrant_dir, copy_dir)
-            copy_dir.chmod(0o700)
-            for path in copy_dir.rglob("*"):
-                path.chmod(0o700 if path.is_dir() else 0o600)
-            client = QdrantClient(path=str(copy_dir))
-        stack.callback(client.close)
-        count = _collection_count(client)
-        if count != manifest.get("passage_count"):
-            raise IndexNotReadyError("the active collection is partial or contains stale points; run index")
-        vectors = np.empty((count, manifest["dense_dimension"]), dtype=np.float64)
-        payloads: list[dict[str, Any]] = [{}] * count
-        local = client._client
-        assert isinstance(local, QdrantLocal)
-        # Scroll returns point ID order. Qdrant scores in its persisted row order.
-        row_indices = local.collections[COLLECTION_NAME].ids
-        offset = None
-        while count:
-            points, offset = client.scroll(
-                collection_name=COLLECTION_NAME, limit=1024, offset=offset, with_payload=True, with_vectors=True,
-            )
-            for point in points:
-                vector = point.vector
-                if not isinstance(vector, dict) or DENSE_VECTOR_NAME not in vector:
-                    raise IndexNotReadyError("an active passage is missing its dense vector; run index")
-                row = row_indices[point.id]
-                vectors[row] = vector[DENSE_VECTOR_NAME]
-                payloads[row] = point.payload or {}
-            if offset is None:
-                break
+    try:
+        client = QdrantClient(path=str(qdrant_dir))
+    except OSError:
+        # Local Qdrant needs a writable lock even when the collection is only read.
+        with _qdrant_copy(qdrant_dir) as client:
+            vectors, payloads = _read_qdrant_passages(client, manifest)
+    else:
+        with closing(client):
+            vectors, payloads = _read_qdrant_passages(client, manifest)
     qdrant_stat = _qdrant_stat(generation_dir)
-    _write_fast_sidecar(generation_dir, manifest, vectors, payloads, qdrant_stat)
+    _write_fast_sidecar(generation_dir, manifest, vectors, payloads, qdrant_stat, required=require_sidecar)
     return _FastHybridIndex(vectors, payloads), qdrant_stat
 
 
