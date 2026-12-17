@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""LoRA or QLoRA SFT for Qwen3.5-0.8B on the Next Lab RAG answer format.
+"""Fine-tune Qwen3.5-0.8B on the Next Lab RAG answer format.
 
 The manual training loop uses batch size 1, gradient accumulation and
 gradient checkpointing. QLoRA uses 4-bit NF4 weights and paged 8-bit AdamW;
-LoRA uses BF16 weights and torch AdamW.
+LoRA and full fine-tuning use BF16 weights and torch AdamW.
 
 Loss is applied to the assistant completion only. Prompts are built by
 training/build_sft_dataset.py and match nextlab_rag.answering._qwen_prompt,
@@ -21,11 +21,10 @@ import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import torch
-from huggingface_hub import HfApi
-from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
-from transformers import AutoModelForCausalLM, AutoTokenizer
+if TYPE_CHECKING:
+    import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = REPO_ROOT / "training/data"
@@ -42,11 +41,15 @@ LORA_TARGETS = [
 
 
 def log(msg: str) -> None:
+    import torch
+
     gpu = torch.cuda.max_memory_allocated() / 2**30
     print(f"[{time.strftime('%H:%M:%S')}] {msg} | cuda_peak={gpu:.2f}GiB", flush=True)
 
 
 def resolve_model_id() -> str:
+    from huggingface_hub import HfApi
+
     api = HfApi()
     for candidate in MODEL_CANDIDATES:
         try:
@@ -62,6 +65,8 @@ def load_rows(path: Path) -> list[dict]:
 
 
 def prompt_token_ids(tokenizer, messages: list[dict]) -> list[int]:
+    import torch
+
     ids = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=True)
     if isinstance(ids, Mapping):
         ids = ids["input_ids"]
@@ -88,6 +93,8 @@ def encode_example(tokenizer, example: dict, max_len: int) -> tuple[list[int], l
 
 
 def collate(batch: list[tuple[list[int], list[int]]]) -> dict[str, torch.Tensor]:
+    import torch
+
     pad_id = collate.pad_id
     width = max(len(ids) for ids, _ in batch)
     input_ids, labels, attention = [], [], []
@@ -111,6 +118,8 @@ def batch_loss(model, batch: dict[str, torch.Tensor]) -> torch.Tensor:
     over ~2k tokens is what OOM'd the 4 GB card). CE is computed in float32
     chunks over those kept positions only.
     """
+    import torch
+
     input_ids = batch["input_ids"].to(model.device)
     attention_mask = batch["attention_mask"].to(model.device)
     labels = batch["labels"].to(model.device)
@@ -139,40 +148,44 @@ def batch_loss(model, batch: dict[str, torch.Tensor]) -> torch.Tensor:
     return total / keep.sum()
 
 
-@torch.no_grad()
 def evaluate(model, tokenizer, rows: list[dict], max_len: int) -> tuple[float, int]:
+    import torch
+
     model.eval()
     losses = []
     skipped = 0
-    for example in rows:
-        encoded = encode_example(tokenizer, example, max_len)
-        if encoded is None:
-            skipped += 1
-            continue
-        batch = collate([(encoded)])
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            loss = batch_loss(model, batch)
-        losses.append(loss.item())
+    with torch.no_grad():
+        for example in rows:
+            encoded = encode_example(tokenizer, example, max_len)
+            if encoded is None:
+                skipped += 1
+                continue
+            batch = collate([encoded])
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                loss = batch_loss(model, batch)
+            losses.append(loss.item())
     model.train()
     avg = sum(losses) / len(losses) if losses else float("nan")
     return avg, skipped
 
 
-@torch.no_grad()
 def sample_generation(model, tokenizer, example: dict) -> str:
+    import torch
+
     was_training = model.training
     model.eval()
     prompt_ids = prompt_token_ids(tokenizer, example["messages"])
     ids = torch.tensor([prompt_ids], dtype=torch.long, device=model.device)
-    out = model.generate(
-        input_ids=ids,
-        attention_mask=torch.ones_like(ids),
-        max_new_tokens=48,
-        do_sample=False,
-        eos_token_id=tokenizer.eos_token_id,
-        pad_token_id=tokenizer.eos_token_id,
-    )
-    text = tokenizer.decode(out[0, ids.shape[1]:], skip_special_tokens=True)
+    with torch.no_grad():
+        out = model.generate(
+            input_ids=ids,
+            attention_mask=torch.ones_like(ids),
+            max_new_tokens=48,
+            do_sample=False,
+            eos_token_id=tokenizer.eos_token_id,
+            pad_token_id=tokenizer.eos_token_id,
+        )
+        text = tokenizer.decode(out[0, ids.shape[1]:], skip_special_tokens=True)
     if was_training:
         model.train()
     return text.strip()
@@ -180,8 +193,9 @@ def sample_generation(model, tokenizer, example: dict) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--method", choices=("qlora", "lora"), default="qlora")
+    parser.add_argument("--method", choices=("qlora", "lora", "full_bf16"), default="qlora")
     parser.add_argument("--model", help="Hugging Face model ID or local snapshot path")
+    parser.add_argument("--model-revision", help="Hugging Face model revision to load")
     parser.add_argument("--train-file", type=Path, default=DATA_DIR / "gen_sft_train.jsonl")
     parser.add_argument("--val-file", type=Path, default=DATA_DIR / "gen_sft_val.jsonl")
     parser.add_argument("--run-dir", type=Path, default=REPO_ROOT / "training/runs/run-0001")
@@ -192,10 +206,32 @@ def main() -> None:
     parser.add_argument("--max-len", type=int, default=3072)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--skip-generation-check", action="store_true")
+    parser.add_argument("--eval-file", action="append", type=Path, default=[])
+    parser.add_argument(
+        "--leakage-report", type=Path, nargs="?", default=argparse.SUPPRESS,
+        help="Write the leakage report to PATH or to the run directory if PATH is omitted",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Validate data and write a run manifest")
     args = parser.parse_args()
 
-    # Refuse to train on data that leaks an eval question or gold chunk. The
-    # checker writes training/data/leakage-report.json and has no skip flag.
+    if args.dry_run:
+        # Direct script execution puts training/ on the import path.
+        sys.path.insert(0, str(REPO_ROOT))
+        from nextlab.config import sha256_file, to_manifest_dict, write_json
+        from nextlab.training.leakage import DEFAULT_EVAL_FILES
+        from nextlab.training.pipeline import read_sft_rows
+
+        for name in ("epochs", "grad_accum", "lora_r", "max_len"):
+            if getattr(args, name) <= 0:
+                parser.error(f"--{name.replace('_', '-')} must be positive")
+        if args.lr <= 0 or not math.isfinite(args.lr):
+            parser.error("--lr must be finite and positive")
+        try:
+            train_rows = read_sft_rows(args.train_file)
+            val_rows = read_sft_rows(args.val_file, allow_empty=True)
+        except ValueError as exc:
+            parser.error(str(exc))
+
     check_cmd = [
         sys.executable,
         str(REPO_ROOT / "training/check_training_leakage.py"),
@@ -204,12 +240,39 @@ def main() -> None:
         "--train-file",
         str(args.val_file),
     ]
+    for path in args.eval_file:
+        check_cmd.extend(("--eval-file", str(path)))
+    report_path = DATA_DIR / "leakage-report.json"
+    has_leakage_flag = hasattr(args, "leakage_report")
+    explicit_report = getattr(args, "leakage_report", None)
+    if explicit_report is not None:
+        report_path = explicit_report
+        check_cmd.extend(("--report", str(report_path)))
+    elif has_leakage_flag or args.dry_run:
+        report_path = args.run_dir / "leakage-report.json"
+        check_cmd.extend(("--report", str(report_path)))
     print(f"[leakage] checking {args.train_file} and {args.val_file}", flush=True)
     check = subprocess.run(check_cmd)
     if check.returncode != 0:
-        raise SystemExit(
-            "training leakage check failed; see training/data/leakage-report.json"
-        )
+        raise SystemExit(f"training leakage check failed; see {report_path}")
+
+    if args.dry_run:
+        eval_files = args.eval_file or [REPO_ROOT / path for path in DEFAULT_EVAL_FILES]
+        config = to_manifest_dict(dict(vars(args), eval_file=eval_files, leakage_report=report_path))
+        write_json(args.run_dir / "run-manifest.json", {
+            "config": config,
+            "method": args.method,
+            "input_sha256": {
+                str(path): sha256_file(path) for path in (args.train_file, args.val_file, *eval_files)
+            },
+            "train_examples": len(train_rows),
+            "val_examples": len(val_rows),
+            "leakage_report": str(report_path),
+        })
+        return
+
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     torch.manual_seed(args.seed)
     random.seed(args.seed)
@@ -218,7 +281,8 @@ def main() -> None:
     model_id = args.model or resolve_model_id()
     log(f"model={model_id} method={args.method}")
 
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    revision_kwargs = {"revision": args.model_revision} if args.model_revision else {}
+    tokenizer = AutoTokenizer.from_pretrained(model_id, **revision_kwargs)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.eos_token
     collate.pad_id = tokenizer.pad_token_id
@@ -235,7 +299,7 @@ def main() -> None:
         f"val_encoded={len(val_encoded)} "
         f"tokens: min={lengths[0]} median={lengths[len(lengths)//2]} max={lengths[-1]}")
 
-    model_kwargs = {"dtype": torch.bfloat16, "low_cpu_mem_usage": True}
+    model_kwargs = {"dtype": torch.bfloat16, "low_cpu_mem_usage": True, **revision_kwargs}
     if args.method == "qlora":
         from transformers import BitsAndBytesConfig
 
@@ -248,20 +312,26 @@ def main() -> None:
     model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs).to("cuda:0")
     model.config.use_cache = False
     if args.method == "qlora":
+        from peft import prepare_model_for_kbit_training
+
         model = prepare_model_for_kbit_training(
             model, use_gradient_checkpointing=True,
             gradient_checkpointing_kwargs={"use_reentrant": False},
         )
     else:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    model = get_peft_model(
-        model,
-        LoraConfig(
-            r=args.lora_r, lora_alpha=2 * args.lora_r, lora_dropout=0.05,
-            bias="none", task_type="CAUSAL_LM", target_modules=LORA_TARGETS,
-        ),
-    )
-    model.print_trainable_parameters()
+    if args.method != "full_bf16":
+        from peft import LoraConfig, get_peft_model
+
+        model = get_peft_model(
+            model,
+            LoraConfig(
+                r=args.lora_r, lora_alpha=2 * args.lora_r, lora_dropout=0.05,
+                bias="none", task_type="CAUSAL_LM", target_modules=LORA_TARGETS,
+            ),
+            **revision_kwargs,
+        )
+        model.print_trainable_parameters()
     model.train()
 
     if args.method == "qlora":
@@ -306,10 +376,11 @@ def main() -> None:
                 f"lr={scheduler.get_last_lr()[0]:.2e}")
         val_loss, val_skipped = evaluate(model, tokenizer, val_rows, args.max_len)
         log(f"epoch={epoch + 1} done val_loss={val_loss:.4f} val_skipped_too_long={val_skipped}")
-        adapter_dir = args.run_dir / f"adapter-epoch{epoch + 1}"
-        model.save_pretrained(adapter_dir)
-        tokenizer.save_pretrained(adapter_dir)
-        log(f"saved adapter to {adapter_dir}")
+        checkpoint_type = "checkpoint" if args.method == "full_bf16" else "adapter"
+        checkpoint_dir = args.run_dir / f"{checkpoint_type}-epoch{epoch + 1}"
+        model.save_pretrained(checkpoint_dir)
+        tokenizer.save_pretrained(checkpoint_dir)
+        log(f"saved {checkpoint_type} to {checkpoint_dir}")
 
     if not args.skip_generation_check:
         for example in val_rows[:2]:
