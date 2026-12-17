@@ -433,6 +433,22 @@ def test_cleanup_failure_keeps_the_published_index_and_noop_retries(indexed, mon
     assert _snapshot(published) == before
 
 
+def test_cleanup_reports_directory_enumeration_error(indexed, monkeypatch) -> None:
+    pipeline, _ = indexed
+    indexes_dir = pipeline.rag_dir / "indexes"
+    real_iterdir = Path.iterdir
+
+    def fail_iterdir(self):
+        if self == indexes_dir:
+            raise PermissionError("simulated unreadable indexes directory")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", fail_iterdir)
+    result = pipeline.update_index()
+    assert result["changed"] is False
+    assert result["cleanup_failed_generations"] == [str(indexes_dir)]
+
+
 def test_update_cli_json_human_and_force_rebuild(indexed, capsys: pytest.CaptureFixture[str]) -> None:
     pipeline, embedder = indexed
     args = [

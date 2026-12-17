@@ -164,6 +164,10 @@ def test_legacy_html_sections_are_unchanged_on_resubmission(legacy):
     assert _snapshot(output) == before
 
     legacy.update(documents=[{"canonical_url": document["canonical_url"], "title": "New title"}])
+    assert _rows(legacy, "documents")["legacy"]["sections"] == document["sections"]
+    assert _rows(legacy, "chunks", "chunk_id")["legacy-chunk"]["title"] == "New title"
+
+    legacy.update(documents=[{**document, "title": "New title"}], force=True)
     chunk, = _rows(legacy, "chunks", "chunk_id").values()
     assert chunk["section_heading"] == "Reviewed"
     assert chunk["section_level"] == 2
@@ -444,7 +448,7 @@ def test_rollback_keeps_backup_and_restores_other_files(pipeline, monkeypatch):
     restored = []
 
     def replace_path(source, target):
-        if Path(source).parent.name == "backup":
+        if Path(source).parent.name.startswith(".nextlab-backup-"):
             restored.append(target.name)
             if target.name == "chunks.jsonl":
                 raise OSError("simulated rollback failure")
@@ -460,7 +464,7 @@ def test_rollback_keeps_backup_and_restores_other_files(pipeline, monkeypatch):
     with pytest.raises(ValueError, match="simulated live verification failure") as failure:
         pipeline.update(documents=[{"doc_id": "extra", "text": "Added text."}])
     assert restored == ["manifest.json", "provenance.jsonl", "chunks.jsonl", "documents.jsonl"]
-    recovery, = output.glob(".nextlab-recovery-*")
+    recovery, = output.glob(".nextlab-backup-*")
     assert str(recovery) in failure.value.__notes__[0]
     assert (recovery / "chunks.jsonl").read_bytes() == before[Path("chunks.jsonl")][1]
     for name in ("manifest.json", "provenance.jsonl", "documents.jsonl"):
@@ -635,9 +639,53 @@ def test_web_update_dry_run_does_not_create_files(pipeline, monkeypatch, collect
     custom = {"base": None, "inherited": InheritedCrawler(), "legacy_override": LegacyCrawler()}
     config = replace(pipeline.config, collector="web_crawler", seed_urls=["https://example.test/page"])
     crawler = DataPipeline(config, collector=custom[collector_kind])
-    result = crawler.update(dry_run=True)
-    assert result["summary"]["documents_added"] == 1
+    if collector_kind == "legacy_override":
+        with pytest.raises(ValueError, match="must accept dry_run"):
+            crawler.update(dry_run=True)
+    else:
+        result = crawler.update(dry_run=True)
+        assert result["summary"]["documents_added"] == 1
     assert _snapshot(pipeline.config.output_dir) == before
+
+
+def test_metadata_only_update_preserves_manual_chunks_and_redactions(tmp_path):
+    raw = tmp_path / "raw"
+    write_jsonl(raw / "docs.jsonl", [
+        {"doc_id": "alpha", "title": "Original Title", "text": "Reach team@example.org for Alpha details."},
+    ])
+    output = tmp_path / "dataset"
+    pipeline = DataPipeline(DataConfig(input_dir=raw, output_dir=output, redactor="regex_pii", chunk_size=120, chunk_overlap=0))
+    initial = pipeline.run()
+    assert initial["redaction_counts"]["email"] >= 1
+
+    pipeline.update_chunks(
+        update=[{"chunk_id": "alpha-000-000", "text": "Manually curated Alpha text for staff@example.org."}],
+        add=[{"chunk_id": "alpha-manual-001", "doc_id": "alpha", "text": "Extra manual note."}],
+    )
+    redactions_before = _manifest(pipeline)["redaction_counts"]["email"]
+
+    result = pipeline.update(documents=[{"doc_id": "alpha", "title": "Updated Title"}])
+    assert result["summary"]["documents_updated"] == 1
+    chunks = _rows(pipeline, "chunks", "chunk_id")
+    assert set(chunks) == {"alpha-000-000", "alpha-manual-001"}
+    assert chunks["alpha-000-000"]["title"] == "Updated Title"
+    assert chunks["alpha-000-000"]["text"] == "Manually curated Alpha text for [REDACTED_EMAIL]."
+    assert chunks["alpha-manual-001"]["title"] == "Updated Title"
+    assert chunks["alpha-manual-001"]["text"] == "Extra manual note."
+    assert result["redaction_counts"]["email"] == redactions_before
+
+
+@pytest.mark.parametrize("bad_patch, message", [
+    ({"chunk_index": {"contact": "me@example.org"}}, "chunk_index must be an integer"),
+    ({"chunk_index": True}, "chunk_index must be an integer"),
+    ({"rights_status": ["me@example.org"]}, "rights_status must be a string"),
+    ({"license_status": {"email": "me@example.org"}}, "license_status must be a string"),
+    ({"manual_redactions": {"text": {"email": 99}}}, "manual_redactions is managed"),
+])
+def test_chunk_update_rejects_malformed_exempt_fields(pipeline, bad_patch, message):
+    redacting = DataPipeline(replace(pipeline.config, redactor="regex_pii"))
+    with pytest.raises(ValueError, match=message):
+        redacting.update_chunks(add=[{"doc_id": "beta", "text": "Clean chunk.", **bad_patch}])
 
 
 def test_manifest_history_is_capped(pipeline):

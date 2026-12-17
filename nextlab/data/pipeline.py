@@ -65,6 +65,9 @@ def _validate_rows(documents: list[dict], chunks: list[dict], provenance: list[d
         if not isinstance(text, str) or not text.strip():
             raise ValueError(f"Chunk {chunk_id} must have non-empty text")
     for row in chain(documents, chunks):
+        for key in ("rights_status", "license_status"):
+            if key in row and row[key] is not None and not isinstance(row[key], str):
+                raise ValueError(f"{key} must be a string for {row.get('chunk_id', row['doc_id'])}")
         if not any(isinstance(row.get(key), str) and row[key].strip() for key in ("rights_status", "license_status")):
             raise ValueError(f"Missing rights or license status for {row.get('chunk_id', row['doc_id'])}")
 

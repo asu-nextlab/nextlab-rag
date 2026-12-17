@@ -12,10 +12,9 @@ from dataclasses import fields
 from datetime import datetime, timezone
 from inspect import signature
 from pathlib import Path
-from shutil import copy2, copymode
-from tempfile import TemporaryDirectory
+from shutil import copy2, copymode, rmtree
+from tempfile import TemporaryDirectory, mkdtemp
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4
 
 from nextlab.config import read_jsonl, redact_secrets, write_json, write_jsonl
 
@@ -144,11 +143,14 @@ def _publish(
     write_json(staged / _MANIFEST, manifest)
     verify(staged)
 
-    backup = staged / "backup"
-    backup.mkdir()
-    for name in files:
-        if (output / name).exists():
-            os.link(output / name, backup / name)
+    backup = Path(mkdtemp(prefix=".nextlab-backup-", dir=output))
+    try:
+        for name in files:
+            if (output / name).exists():
+                os.link(output / name, backup / name)
+    except BaseException:
+        rmtree(backup, ignore_errors=True)
+        raise
 
     review_stat = ledger.parent.stat() if _LEDGER in files and ledger.parent.exists() else None
     create_review_dir = _LEDGER in files and review_stat is None
@@ -172,9 +174,12 @@ def _publish(
             except OSError:
                 failed.append(name)
         if failed:
-            recovery = output / f".nextlab-recovery-{uuid4().hex[:8]}"
-            backup.rename(recovery)
-            error.add_note(f"Could not restore {', '.join(failed)}. Backups are in {recovery}")
+            error.add_note(f"Could not restore {', '.join(failed)}. Backups are in {backup}")
+        else:
+            try:
+                rmtree(backup)
+            except OSError as cleanup_error:
+                error.add_note(f"Could not remove backup directory {backup}. {cleanup_error}")
         if _LEDGER in files and not ledger.exists() and ledger.parent.exists():
             try:
                 if create_review_dir:
@@ -184,6 +189,8 @@ def _publish(
             except OSError as cleanup_error:
                 error.add_note(f"Could not restore {ledger.parent}. {cleanup_error}")
         raise
+    else:
+        rmtree(backup, ignore_errors=True)
 
 
 def _publish_update(output: Path, before: Tables, after: Tables, manifest: Row) -> None:
@@ -281,10 +288,9 @@ def _collect_documents(
             crawl = pipeline.collector.collect
             try:
                 signature(crawl).bind(config, dry_run=True)
-            except TypeError:
-                incoming.extend(WebCrawlerCollector.collect(pipeline.collector, config, dry_run=True))
-            else:
-                incoming.extend(crawl(config, dry_run=True))
+            except TypeError as exc:
+                raise ValueError("WebCrawlerCollector subclass must accept dry_run for dry-run updates") from exc
+            incoming.extend(crawl(config, dry_run=True))
         else:
             incoming.extend(pipeline.collector.collect(config))
     return incoming
@@ -368,12 +374,24 @@ def _correction_ids(row: Row, known: set[str]) -> None:
 
 
 def _provenance(
-    previous: Row, old: Row | None, document: Row, raw: RawDocument, redactions: Row, timestamp: str,
+    previous: Row,
+    old: Row | None,
+    document: Row,
+    raw: RawDocument,
+    redactions: Row,
+    timestamp: str,
+    *,
+    preserve_redactions: bool = False,
 ) -> Row:
     row = deepcopy(previous)
+    merged_redactions = dict(redactions)
+    if preserve_redactions and isinstance(previous.get("redactions"), Mapping):
+        combined: Counter[str] = Counter(previous["redactions"])
+        combined.update(redactions)
+        merged_redactions = dict(combined)
     row.update(
         doc_id=document["doc_id"], canonical_url=document.get("canonical_url", ""),
-        content_sha256=document["content_sha256"], redactions=redactions, updated_at=timestamp,
+        content_sha256=document["content_sha256"], redactions=merged_redactions, updated_at=timestamp,
     )
     row["review_correction_ids"] = list(dict.fromkeys([
         *row.get("review_correction_ids", []),
@@ -453,6 +471,9 @@ def update_dataset(
         if removed.keys() & requested:
             raise ValueError("Cannot remove and re-chunk the same document")
 
+        chunks_by_doc: dict[str, list[Row]] = defaultdict(list)
+        for chunk in before["chunks"]:
+            chunks_by_doc[chunk["doc_id"]].append(chunk)
         chunk_config = _chunk_config(pipeline.config)
         targets = set()
         replacements = {}
@@ -480,6 +501,7 @@ def update_dataset(
 
             old = docs.get(doc_id)
             correction_fields = document
+            preserve_chunks = False
             if old is not None:
                 if (
                     document.get("capture_completeness") != "unavailable"
@@ -493,18 +515,29 @@ def update_dataset(
                     if not document.get(key) and key in old:
                         document[key] = old[key]
                 metadata_changed = any(document.get(key) != old.get(key) for key in metadata_fields)
-                if _unchanged(old, document) and not (
-                    metadata_changed or force or chunking_changed or rechunk_all or doc_id in requested
-                ):
+                needs_rechunk = force or chunking_changed or rechunk_all or doc_id in requested
+                if _unchanged(old, document) and not (metadata_changed or needs_rechunk):
                     _record(summary, "documents", "unchanged", doc_id)
                     continue
+                content_same = _content_hash(old) == document["content_sha256"] and _sections(old) == _sections(document)
+                preserve_chunks = content_same and not needs_rechunk and bool(chunks_by_doc.get(doc_id))
             if "review_correction_ids" in correction_fields:
                 _correction_ids(correction_fields, corrections)
             document["doc_id"] = doc_id
             docs[doc_id] = document
-            provenance[doc_id] = _provenance(provenance.get(doc_id, {}), old, document, raw, redactions, timestamp)
-            provenance[doc_id]["chunk_config"] = chunk_config
-            replacements[doc_id] = pipeline.chunker.chunk(document, pipeline.config)
+            provenance[doc_id] = _provenance(
+                provenance.get(doc_id, {}), old, document, raw, redactions, timestamp,
+                preserve_redactions=preserve_chunks,
+            )
+            if preserve_chunks:
+                metadata_updates = {
+                    key: document[key] for key in _INHERITED
+                    if key in document and document[key] != old.get(key)
+                }
+                replacements[doc_id] = [{**chunk, **metadata_updates} for chunk in chunks_by_doc[doc_id]]
+            else:
+                provenance[doc_id]["chunk_config"] = chunk_config
+                replacements[doc_id] = pipeline.chunker.chunk(document, pipeline.config)
             _record(summary, "documents", "added" if old is None else "updated", doc_id)
 
         for doc_id in removed:
@@ -607,6 +640,8 @@ def update_dataset_chunks(
                 raise ValueError(f"Duplicate chunk_id: {chunk_id}")
             if previous is None and operation == "update":
                 raise ValueError(f"Unknown chunk_id: {chunk_id}")
+            if "manual_redactions" in patch:
+                raise ValueError("manual_redactions is managed by the pipeline")
             row = {**(previous or {}), **patch}
             doc_id = row.get("doc_id")
             if not isinstance(doc_id, str) or doc_id not in docs:
@@ -630,9 +665,12 @@ def update_dataset_chunks(
             for field in ("section_heading", "title", "canonical_url", "source_type"):
                 if field in row and not isinstance(row[field], str):
                     raise ValueError(f"{field} must be a string")
-            level = row.get("section_level", 0)
-            if not isinstance(level, int) or isinstance(level, bool):
-                raise ValueError("section_level must be an integer")
+            for field in ("rights_status", "license_status"):
+                if field in row and row[field] is not None and not isinstance(row[field], str):
+                    raise ValueError(f"{field} must be a string")
+            for field in ("section_level", "chunk_index"):
+                if field in row and (not isinstance(row[field], int) or isinstance(row[field], bool)):
+                    raise ValueError(f"{field} must be an integer")
             if type(row.get("chunk_index")) is int:
                 next_index[doc_id] = max(next_index[doc_id], row["chunk_index"] + 1)
             _correction_ids(row, corrections)

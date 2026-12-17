@@ -858,16 +858,19 @@ def _update_summary(update: _IndexUpdate, passage_count: int, reused: int, *, ch
 
 
 def _cleanup_old_generations(indexes: Path, active_generation: str) -> list[str]:
-    failed = []
-    with suppress(OSError):
-        for generation in indexes.iterdir():
-            if generation.name == active_generation:
-                continue
-            try:
-                if generation.is_dir():
-                    shutil.rmtree(generation)
-            except OSError:
-                failed.append(generation.name)
+    failed: list[str] = []
+    try:
+        entries = list(indexes.iterdir())
+    except OSError:
+        return [str(indexes)]
+    for generation in entries:
+        if generation.name == active_generation:
+            continue
+        try:
+            if generation.is_dir():
+                shutil.rmtree(generation)
+        except OSError:
+            failed.append(generation.name)
     return failed
 
 
