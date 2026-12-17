@@ -24,13 +24,37 @@ redactors `none` and `regex_pii`, and chunkers `sliding_window` and `paragraph`.
 required metadata, and chunk text. `nextlab data export` wraps the reviewed
 export process and takes explicit export and review directories.
 
+`nextlab data update` and `DataPipeline.update()` modify an existing dataset in
+place without rebuilding untouched records. Incoming documents match existing
+records by `doc_id` or `canonical_url`. Modified documents replace their record
+and regenerate their chunks while keeping provenance history and correction
+links. The updater skips unchanged documents unless `--force` is set or the
+chunking settings changed. The same command removes documents
+(`--remove-doc-id`, `--remove-url`) and re-chunks existing documents
+(`--rechunk-doc-id`, `--rechunk-all`).
+
+`nextlab data chunks` (`add`, `update`, `upsert`, `remove`, `apply`) and
+`DataPipeline.update_chunks()` edit individual chunks directly. Each edit
+validates parent document IDs, unique chunk IDs, non-empty text, rights
+metadata, and correction ledger references. Both commands accept `--dry-run` to
+preview counts without writing to disk. Committed updates stage files, verify
+the staged dataset, and replace files atomically under an exclusive directory
+lock while leaving untouched legacy fields and `review/` files intact.
+
 ## RAG
 
 `nextlab.rag` uses a Data pipeline dataset or a compatible reviewed export.
 `nextlab rag index` writes a generation under the index directory and updates its
-`current.json` pointer. `search` returns ranked passages. `ask` builds an answer
-from those passages. `chat` keeps history and can route each turn to RAG or
-general chat.
+`current.json` pointer. `nextlab rag update`, `RagPipeline.update_index()`, and
+`nextlab_rag.update_index()` sync the index after dataset edits. When the active
+generation uses the same embedding model, artifact identity, schema, passage
+limits, and package versions, the updater reuses stored dense vectors for
+unchanged passages and embeds only new or modified passages. It then verifies
+the staged generation and switches `current.json` atomically. When no active
+generation exists, settings change, or `--force-rebuild` is set, the updater
+falls back to a full rebuild. `search` returns ranked passages. `ask` builds an
+answer from those passages. `chat` keeps history and can route each turn to RAG
+or general chat.
 
 | Component | Choices |
 | --- | --- |

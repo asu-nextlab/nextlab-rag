@@ -58,14 +58,30 @@ nextlab data run --config configs/data.toml --input-dir raw
 nextlab data verify --dataset-dir captures/nextlab-example/dataset
 ```
 
+To update an existing dataset without rebuilding it from scratch, add, replace,
+remove, or re-chunk documents with `nextlab data update`, or edit individual
+chunks with `nextlab data chunks`. Add `--dry-run` to preview counts before
+writing.
+
+```bash
+nextlab data update --dataset-dir captures/nextlab-example/dataset --input-dir new-raw --dry-run
+nextlab data update --dataset-dir captures/nextlab-example/dataset --input-dir new-raw
+nextlab data chunks add --dataset-dir captures/nextlab-example/dataset --doc-id <doc_id> --text "Additional note."
+nextlab data verify --dataset-dir captures/nextlab-example/dataset
+```
+
 ### RAG
 
-Build an index, search for passages, or send passages to a model for a cited
-answer. The [RAG config](configs/rag.toml) selects the dataset, index, and adapters.
-This example builds a separate index for the dataset produced above.
+Build an index, update an existing index incrementally, search for passages, or
+send passages to a model for a cited answer. The [RAG config](configs/rag.toml)
+selects the dataset, index, and adapters. After updating a dataset, run
+`nextlab rag update` to reuse embeddings for unchanged passages and embed only
+new or modified ones.
 
 ```bash
 nextlab rag index --dataset-dir captures/nextlab-example/dataset \
+  --rag-dir captures/nextlab-example/index --embedder hashing
+nextlab rag update --dataset-dir captures/nextlab-example/dataset \
   --rag-dir captures/nextlab-example/index --embedder hashing
 nextlab rag search --dataset-dir captures/nextlab-example/dataset \
   --rag-dir captures/nextlab-example/index --embedder hashing 'What is Next Lab?'
@@ -108,10 +124,11 @@ previous results.
 - For Data, set `collector` to `web_crawler` with `seed_urls` or use `local_files`.
   Choose `sliding_window` or `paragraph` for chunking and `regex_pii` or `none`
   for redaction. Review each record's rights and completeness before sharing it.
-- For RAG, point `--dataset-dir` and `--rag-dir` to a matching pair. Rebuild the
-  index when changing the embedder or embedding model. Choose `hybrid`, `dense`,
-  or `bm25` with `--retrieval-mode`, and `none`, `cross_encoder`, or `fastembed`
-  with `--reranker`.
+- For RAG, point `--dataset-dir` and `--rag-dir` to a matching pair. Run
+  `nextlab rag update` after editing the dataset to reuse vectors for unchanged
+  passages. Changing the embedder or embedding model triggers a full rebuild.
+  Choose `hybrid`, `dense`, or `bm25` with `--retrieval-mode`, and `none`,
+  `cross_encoder`, or `fastembed` with `--reranker`.
 - Point `--base-url` and `--model` at an OpenAI-compatible server such as
   `llama-server`, or pass `--model-path` for local Hugging Face weights or a LoRA
   adapter. Store endpoint credentials in `NEXTLAB_RAG_API_KEY`.
