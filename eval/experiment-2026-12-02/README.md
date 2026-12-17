@@ -14,20 +14,21 @@ This directory runs the clean comparison that decides whether the LoRA adapter a
 
 ## Commands
 
-On Sol, from `/scratch/syadav42/nextlab-eval-2026-12-02`:
+The original December 2026 comparison ran on a GPU cluster using archived batch scripts that have been removed from the repository. For new training and evaluation runs on any GPU machine or cluster, use the portable CLI:
 
 ```bash
-# 1. Train 3 seeds. Each run saves adapter-epoch1, adapter-epoch2, adapter-epoch3.
-sbatch --account=class_cse579spring2026 --qos=class training/sol/train-array.sbatch
+# 1. Run training (see configs/train.toml for defaults).
+nextlab train run --config configs/train.toml
 
-# 2. Prepare fixed retrieval for dev, holdout, and fresh.
-sbatch --account=class_cse579spring2026 --qos=class training/sol/fast-retrieval.sbatch
+# 2. Run retrieval comparison (see configs/eval.toml).
+nextlab eval retrieval --config configs/eval.toml
 
-# 3. Generate all arms and score them.
-sbatch --account=class_cse579spring2026 --qos=class training/sol/generate.sbatch
+# 3. For answer comparisons, copy configs/eval.toml, add at least one
+#    [[answer_arms]] table, and set baseline_arm to match an arm name.
+nextlab eval answers --config path/to/eval-answers.toml
 ```
 
-The generation step writes `generation/predictions/<variant>__<split>__<arm>.jsonl` and `generation/scores/summary.{json,md}`.
+The generation step wrote `generation/predictions/<variant>__<split>__<arm>.jsonl` and `generation/scores/summary.{json,md}`.
 
 ## Local reproduction
 
