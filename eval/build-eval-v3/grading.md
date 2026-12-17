@@ -4,7 +4,7 @@ This run scores the 70 `dev` rows in `eval/questions.v3.jsonl`. It does not use 
 
 ## Correctness
 
-`eval/grade_answers.py` is the grader. Each answerable question carries one or more `required_facts` groups. A group passes when at least one `any_of` alias appears on a token boundary in the normalized answer and is not inside a short negation window. Every group must pass. There is no partial credit.
+`eval/grade_answers.py` is the grader. Each answerable question carries one or more `required_facts` groups. A group passes when at least one `any_of` alias appears on a token boundary in the normalized answer and is not inside a short negation window. A group fails if the answer contains any alias in `forbidden_any_of`. Every group must pass. There is no partial credit.
 
 The normalization lowercases, removes citation labels, expands small number words, and treats hyphens, dashes, commas in numbers, `%`, `$`, and `&` consistently. A bare correct number still passes. An answer made only of five or more number tokens fails as a numeric salad.
 
@@ -82,11 +82,11 @@ Optional fields:
 - `system_prompt` and `user_prompt`: used when `messages` is absent
 - `source_ids`: the labels the model saw, used to rebuild a shorter trace prompt
 
-If no prompt fields are present, the runner rebuilds the production compact prompt from the prepared sources. `meta.prompt_source` is `prediction_messages`, `prediction_prompts`, or `reconstructed_compact`. Include `messages` in the Sol export if the exact prompt text matters for audit.
+If no prompt fields are present, the runner rebuilds the production compact prompt from the prepared sources. `meta.prompt_source` is `prediction_messages`, `prediction_prompts`, or `reconstructed_compact`. Include `messages` in the prediction export if the exact prompt text matters for audit.
 
 `usage` accepts `input_tokens`/`output_tokens` or `prompt_tokens`/`completion_tokens`. The runner records what the prediction provides. It does not invent model names, token counts, latency, or answers.
 
-The adapter does not call a model, so it cannot enforce a wall-clock ceiling, retry backoff, or a served-model assertion. The Sol runner must record those outcomes in its prediction rows before this adapter sees them.
+The adapter does not call a model, so it cannot enforce a wall-clock ceiling, retry backoff, or a served-model assertion. The generation runner must record those outcomes in its prediction rows before this adapter sees them.
 
 ## Outputs
 

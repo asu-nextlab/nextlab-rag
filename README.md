@@ -1,135 +1,134 @@
-# NextLab RAG tools
+# Next Lab RAG
 
-Public code for the Next Lab collector, local RAG prototype, fine-tuning scripts, and local conversational assistant.
+Build datasets, run retrieval and chat, fine-tune models, and compare results with
+the four Next Lab pipelines and a local Gradio demo.
 
-- **Fine-tuned model (public on Hugging Face):** [`satyalyadav/nextlab-qwen3.5-0.8b`](https://huggingface.co/satyalyadav/nextlab-qwen3.5-0.8b) (BF16 weights and 775 MB 8-bit `Q8_0` GGUF for local `llama.cpp` inference; `51/70` [72.9%] on the fixed 70-question dev eval vs. `38/70` [54.3%] for base `Qwen3.5-0.8B` + RAG).
-- **Reviewed corpus dataset (private on Hugging Face):** [`satyalyadav/nextlab-corpus`](https://huggingface.co/datasets/satyalyadav/nextlab-corpus) (`v5/`, access required; kept private because public access to source pages does not grant blanket reuse rights). Check each record's rights and license fields.
-
-The current export has 786 documents and 8,215 chunks. The current local index
-splits those chunks into 12,703 passages of at most 384 tokenizer tokens.
-
-Version 2.0 added a self-contained local release bundle at
-`release/nextlab-corpus-v2/` with JSONL tables, a BEIR-style benchmark, and a
-dataset card. Version 2.3 (`release/nextlab-corpus-v2.3/`) updated the corpus
-to 304 documents and 4,564 chunks, version 4 (`release/nextlab-corpus-v4/`,
-uploaded to `v4/` in `satyalyadav/nextlab-corpus`) expanded it to 690 documents,
-7,547 chunks, and 11,416 indexed passages (adding 386 new primary sources, 5
-revised documents including publisher accessibility text for the three annual
-reports, and 9 provenance-only captures, with all 4,564 historical chunks
-unchanged), and version 5 (`release/nextlab-corpus-v5/`, uploaded to `v5/` in
-`satyalyadav/nextlab-corpus`) expands it to 786 documents, 8,215 chunks, and
-12,703 indexed passages (merging Phases 10 through 14 plus Lead Closeout Waves
-1 and 2 with 96 new primary and recovered sources, 22 revised documents, and 1
-provenance-only capture, while keeping all historical benchmark chunks intact). The v3 eval files are
-`eval/questions.v3.jsonl` (70 active dev questions plus 30 comparison-only test
-questions), `eval/fresh.v3.jsonl` (24 independent questions), and
-`eval/holdout.v4.jsonl` (30 clean candidate holdout questions, 27 answerable
-and 3 unanswerable, awaiting human review). Version 3.0 of `eval/manifest.json`
-records the v2.3 baseline counts, split status, hashes, and absence rechecks. The
-bundles are private because source rights are unresolved. The v2 test split is
-not a clean holdout.
+- The public model includes BF16 weights and a 775 MB Q8_0 GGUF. [satyalyadav/nextlab-qwen3.5-0.8b](https://huggingface.co/satyalyadav/nextlab-qwen3.5-0.8b)
+- The private `v5/` corpus has 786 documents, 8,215 chunks, and an index of 12,703 passages. [satyalyadav/nextlab-corpus](https://huggingface.co/datasets/satyalyadav/nextlab-corpus)
 
 ## Quickstart
 
-Create an environment, install the pinned packages, and sign in with an account
-that can access the private dataset:
+From a fresh checkout, create a Python 3.11 or newer environment. Use an account
+with access to the corpus when signing in to Hugging Face.
 
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install -r requirements-rag.txt -r requirements-dev.txt
+python -m pip install -e ".[rag,dev,demo]" huggingface_hub
 hf auth login
-hf download satyalyadav/nextlab-corpus --repo-type dataset --local-dir . \
-  --include 'v5/**' --max-workers 1
-mv v5/dataset ./dataset
-mkdir -p .rag && mv v5/embeddings/current.json v5/embeddings/indexes .rag/
-python -m nextlab_rag search 'What is ASUniverse?'
+hf download satyalyadav/nextlab-corpus --repo-type dataset \
+  --local-dir captures/nextlab-v5 --include 'v5/**' --max-workers 1
+cp -a captures/nextlab-v5/v5/dataset dataset
+mkdir -p .rag eval
+cp -a captures/nextlab-v5/v5/embeddings/current.json \
+  captures/nextlab-v5/v5/embeddings/indexes .rag/
+cp -a captures/nextlab-v5/v5/questions/questions.v3.jsonl eval/
+nextlab rag search --config configs/rag.toml 'What is ASUniverse?'
 ```
 
-The private `v5/` bundle includes a roughly 64 MB Qdrant index (`12,703` passages)
-matching the redacted `v5/dataset/` corpus hashes. Search uses
-it when its corpus, model, schema, and pinned library signatures match. The
-first query may download model files into ignored `.rag/cache` and builds a
-local in-memory fast-index cache (`fast_index_v1.npz` and `fast_index_v1.json`)
-inside the index directory for warm sub-100 ms retrieval.
+The first query may download the embedding model into `.rag/cache/`. If you
+already have a dataset and index elsewhere, pass both `--dataset-dir` and
+`--rag-dir`. Keep the corpus and index paired.
 
-Search runs a dense query and a BM25 query, fuses the ranked lists, and reranks
-the top 50 passages with `BAAI/bge-reranker-v2-m3-int8`. The first reranked
-search downloads about 0.6 GB of reranker files. Pass `--no-rerank` to skip the
-reranker on a low-memory machine. On the v2.0 dev split, the reranker raised
-hit@5 from 82.5% to 93.7%, kept hit@10 at 96.8%, raised MRR from 0.627 to
-0.767, and raised multi-hop both-chunk coverage from 41.2% to 58.8%. Those are
-historical v2.0 results; the v2.3 corpus and v3 questions have not been rescored
-with this configuration.
-
-## Local conversational assistant
-
-Run the fine-tuned [`satyalyadav/nextlab-qwen3.5-0.8b`](https://huggingface.co/satyalyadav/nextlab-qwen3.5-0.8b) model locally for general chat and grounded Next Lab Q&A with inline citations:
+Download the GGUF and install a compatible `llama-server` for local generation.
+The launcher reuses a healthy local server or starts one when it finds the binary
+and GGUF. See the server setup and other backends in the [local assistant guide](docs/local-assistant.md).
 
 ```bash
 hf download satyalyadav/nextlab-qwen3.5-0.8b \
   --local-dir ~/.local/share/nextlab-models/nextlab-qwen35-0.8b-w4-51 \
   --include 'nextlab-qwen35-0.8b-w4-51-Q8_0.gguf'
-scripts/serve-local-gguf.sh
-python -m nextlab_rag chat --base-url http://127.0.0.1:8081/v1
+NEXTLAB_DEMO_PYTHON="$VIRTUAL_ENV/bin/python" demo/run.sh --config configs/demo.toml
 ```
 
-See [docs/local-assistant.md](docs/local-assistant.md) for GGUF server setup, direct Hugging Face weight loading, slash commands, and memory notes.
+Open `http://127.0.0.1:7860`. You can also use the existing `.venv-pdf` for CLI
+commands or `training/.venv-train` for the demo and local Hugging Face models.
+See the [demo guide](demo/README.md) for requirements.
 
-## Verify source provenance
+## Four pipelines
 
-This optional check downloads the saved source files and the historical inputs
-referenced by the active export. The full source store is about 791 MB.
+### Data
+
+Collect local files or crawl seed URLs, normalize and redact text, then write
+versioned document, chunk, and provenance tables. Set the input directory in the
+[Data config](configs/data.toml) or pass it on the command line.
 
 ```bash
-hf download satyalyadav/nextlab-corpus --repo-type dataset --local-dir . \
-  --include 'dataset/**' --include 'sources/**' \
-  --include 'history/path-map.jsonl' --include 'history/collections/**' \
-  --include '.rag/current.json' --include '.rag/indexes/**' --max-workers 1
-python -m nextlab_scraper.review_export --verify-only --repo-root . --export-dir dataset
+nextlab data run --config configs/data.toml --input-dir raw
+nextlab data verify --dataset-dir captures/nextlab-example/dataset
 ```
 
-## Rebuild the index
+### RAG
 
-If search reports stale signatures, build or resume the local CPU index:
+Build an index, search for passages, or send passages to a model for a cited
+answer. The [RAG config](configs/rag.toml) selects the dataset, index, and adapters.
+This example builds a separate index for the dataset produced above.
 
 ```bash
-./scripts/index-capped.sh
+nextlab rag index --dataset-dir captures/nextlab-example/dataset \
+  --rag-dir captures/nextlab-example/index --embedder hashing
+nextlab rag search --dataset-dir captures/nextlab-example/dataset \
+  --rag-dir captures/nextlab-example/index --embedder hashing 'What is Next Lab?'
+nextlab rag ask --config configs/rag.toml --base-url http://127.0.0.1:8081/v1 \
+  --model nextlab-qwen35-0.8b-w4-51 'What is ASUniverse?'
 ```
 
-The runner needs user systemd. It limits memory to 2 GB, disables swap, uses
-one CPU thread, stops after five minutes without a checkpoint, and has a
-90-minute deadline. Systemd stops the service on OOM. To stop an active run:
+### Training
+
+Prepare supervised fine-tuning splits from retrieval records, check overlap
+with evaluation questions, and plan a local run. Point the
+[Training config](configs/train.toml) at your splits and evaluation set. Install
+`.[train]` for training and add `.[qlora]` for 4-bit QLoRA.
 
 ```bash
-systemctl --user stop nextlab-rag-memory-rebuild
+nextlab train prepare --prepared-path captures/prepared.jsonl \
+  --output-dir training/data/nextlab-example
+nextlab train check-leakage --config configs/train.toml
+nextlab train run --config configs/train.toml --dry-run
 ```
 
-`ask` needs an explicit chat-completions endpoint and model. Set
-`NEXTLAB_RAG_BASE_URL` and `NEXTLAB_RAG_MODEL`; set `NEXTLAB_RAG_API_KEY` when
-the endpoint requires bearer authentication. The CLI does not call a default
-hosted service.
+### Evaluation
 
-The default prompt is tuned for Qwen3.5-0.8B: five 1,200-character passages, no
-worked examples, question last, and one source label. The CLI cleans the answer to one
-short sentence plus one label, keeps the raw answer in JSON output, and refuses
-when a question asks for an achieved value but the passages give only a target.
-Use `--prompt-style compact` for the multi-label prompt and `--prompt-style json`
-for the structured prompt. Use `--no-clean` to keep raw model output.
-
-Run the tests with `python -m pytest -q`. The collector uses Python's standard
-library. PDF extraction tries `pdftotext` first and can use optional `pypdf`
-as a fallback.
-
-Run retrieval on the dev split with:
+Compare retrieval modes on the same questions. To compare generated answers,
+add answer arms to the [Evaluation config](configs/eval.toml) and set a baseline,
+or supply existing prediction files. The report grades required facts and
+citations and gives paired confidence intervals against the baseline.
 
 ```bash
-python scripts/eval_retrieval.py --repo-root . --split dev --top-k 10 \
-  --candidate-limit 50 --rerank
+nextlab eval retrieval --config configs/eval.toml
+nextlab eval compare --config configs/eval.toml \
+  --arm-predictions hybrid=eval/hybrid.jsonl --arm-predictions dense=eval/dense.jsonl
 ```
 
-Transcript and OCR text may be sampled or incomplete. Preserve source-specific
-completeness notes and rights fields with derived results.
+See the [evaluation guide](docs/evaluation.md) for the benchmark history and
+previous results.
 
-See [evaluation status and next steps](docs/evaluation.md) for the benchmark,
-retrieval decisions, and planned model comparison.
+## Swapping components
+
+- For Data, set `collector` to `web_crawler` with `seed_urls` or use `local_files`.
+  Choose `sliding_window` or `paragraph` for chunking and `regex_pii` or `none`
+  for redaction. Review each record's rights and completeness before sharing it.
+- For RAG, point `--dataset-dir` and `--rag-dir` to a matching pair. Rebuild the
+  index when changing the embedder or embedding model. Choose `hybrid`, `dense`,
+  or `bm25` with `--retrieval-mode`, and `none`, `cross_encoder`, or `fastembed`
+  with `--reranker`.
+- Point `--base-url` and `--model` at an OpenAI-compatible server such as
+  `llama-server`, or pass `--model-path` for local Hugging Face weights or a LoRA
+  adapter. Store endpoint credentials in `NEXTLAB_RAG_API_KEY`.
+- Set the training `--method` to `lora`, `qlora`, or `full_bf16` and run
+  `nextlab train run` on whichever GPU machine or cluster you use.
+- In evaluation, add a named retrieval or answer arm for each setting you want
+  to compare. Keep the same questions and split across arms.
+
+## Repository layout
+
+The [architecture reference](docs/architecture.md) covers package locations, file
+formats, and index validation. New commands run through `nextlab` or
+`python -m nextlab`. Existing entry points are still available.
+
+```bash
+python -m nextlab_rag --help
+python -m nextlab_scraper --help
+demo/run.sh --help
+scripts/serve-local-gguf.sh --check
+```

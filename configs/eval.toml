@@ -1,0 +1,24 @@
+# Run nextlab eval retrieval --config configs/eval.toml from the repository root.
+# Set questions_path to your benchmark JSONL file and update split if needed.
+questions_path = "eval/questions.v3.jsonl"
+split = "dev"
+output_dir = "eval/nextlab-example"
+baseline_arm = "hybrid"
+bootstrap_reps = 2000
+seed = 0
+# Uncomment these lines to evaluate a running local llama-server.
+# [[answer_arms]]
+# name = "hybrid"
+# base_url = "http://127.0.0.1:8081/v1"
+
+[[retrieval_arms]]
+name = "hybrid"
+retrieval_mode = "hybrid"
+
+[[retrieval_arms]]
+name = "dense"
+retrieval_mode = "dense"
+
+[[retrieval_arms]]
+name = "bm25"
+retrieval_mode = "bm25"

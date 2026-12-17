@@ -1,0 +1,8 @@
+# Run demo/run.sh --config configs/demo.toml from the repository root.
+# The launcher starts a local llama-server when nothing is listening on llama_port.
+host = "127.0.0.1"
+port = 7860
+llama_port = 8081
+retrieval_mode = "hybrid"
+rerank = false
+top_k = 5

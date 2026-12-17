@@ -14,28 +14,29 @@ This directory runs the clean comparison that decides whether the LoRA adapter a
 
 ## Commands
 
-On Sol, from `/scratch/syadav42/nextlab-eval-2026-12-02`:
+The original December 2026 comparison ran on a GPU cluster using archived batch scripts that have been removed from the repository. For new training and evaluation runs on any GPU machine or cluster, use the portable CLI:
 
 ```bash
-# 1. Train 3 seeds. Each run saves adapter-epoch1, adapter-epoch2, adapter-epoch3.
-sbatch --account=class_cse579spring2026 --qos=class training/sol/train-array.sbatch
+# 1. Run training (see configs/train.toml for defaults).
+nextlab train run --config configs/train.toml
 
-# 2. Prepare fixed retrieval for dev, holdout, and fresh.
-sbatch --account=class_cse579spring2026 --qos=class training/sol/fast-retrieval.sbatch
+# 2. Run retrieval comparison (see configs/eval.toml).
+nextlab eval retrieval --config configs/eval.toml
 
-# 3. Generate all arms and score them.
-sbatch --account=class_cse579spring2026 --qos=class training/sol/generate.sbatch
+# 3. Copy configs/eval.toml, uncomment the example answer arm, and set
+#    baseline_arm to the name of an answer arm.
+nextlab eval answers --config path/to/eval-answers.toml
 ```
 
-The generation step writes `generation/predictions/<variant>__<split>__<arm>.jsonl` and `generation/scores/summary.{json,md}`.
+The generation step wrote `generation/predictions/<variant>__<split>__<arm>.jsonl` and `generation/scores/summary.{json,md}`.
 
 ## Local reproduction
 
-The prediction records include the exact prompt messages, sources, raw output, final answer, status, token count, and elapsed time. `score_arms.py` can rescore them without a model:
+The prediction records include the exact prompt messages, sources, raw output, final answer, status, token count, and elapsed time. Rescoring requires the archived predictions and matching question files, which are absent from a fresh checkout. When those files are present locally, `score_arms.py` can rescore them without a model:
 
 ```bash
 python3 eval/experiment-2026-12-02/score_arms.py \
-  --predictions-dir eval/experiment-2026-12-02/predictions \
+  --predictions-dir eval/experiment-2026-12-02/results/predictions \
   --out-dir eval/experiment-2026-12-02/scores
 ```
 

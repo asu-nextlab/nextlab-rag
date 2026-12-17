@@ -6,9 +6,18 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .mypy_cache/
+build/
+dist/
+*.egg-info/
 
 # Private corpus, capture history, local indexes, and local reports
 dataset/
+/dataset-out/
+/eval-runs/
+/raw/*
+!/raw/L5/
+/raw/L5/*
+!/raw/L5/README.md
 release/
 sources/
 history/
@@ -57,8 +66,12 @@ training/question-gen/review-round1.md
 # Private build-eval reports and traces
 .claude/hillclimb/
 
-# Local demo and its results page
-demo/
+# Local demo private expo and results artifacts (keep reusable demo app tracked)
+/demo/*
+!/demo/app.py
+!/demo/run.sh
+!/demo/README.md
+!/demo/requirements.txt
 training/question-gen/apply_review_round1.py
 
 # Training run artifacts (adapters and logs, large binaries)

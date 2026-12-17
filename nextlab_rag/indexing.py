@@ -35,6 +35,7 @@ from qdrant_client.local.qdrant_local import QdrantLocal
 from .errors import IndexNotReadyError, RagError
 
 EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
+RETRIEVAL_MODES = ("hybrid", "dense", "bm25")
 COLLECTION_NAME = "nextlab_rag"
 DENSE_VECTOR_NAME = "dense"
 TEXT_FIELD = "passage_text"
@@ -265,6 +266,18 @@ def _model_metadata(model_name: str) -> tuple[str, str]:
     return metadata
 
 
+def _resolve_model_metadata(model_name: str, embedder: Any | None = None) -> tuple[str, str]:
+    metadata = getattr(embedder, "model_metadata", None)
+    if not callable(metadata):
+        return _model_metadata(model_name)
+    result = metadata()
+    if not isinstance(result, tuple) or len(result) != 2 or not all(
+        isinstance(value, str) and value.strip() for value in result
+    ):
+        raise RagError("embedding model metadata must be a pair of non-empty strings")
+    return result
+
+
 def _model_file_hash(path: Path, now_ns: int) -> str:
     stat = path.stat()
     if _must_hash(stat, now_ns):
@@ -451,6 +464,13 @@ def _index_lock(rag_dir: Path) -> Iterator[None]:
 
 
 def _load_embedder(model_name: str, cache_dir: Path) -> Any:
+    if model_name.startswith("hashing:"):
+        from nextlab.rag.adapters import HashingEmbedder
+
+        match = re.fullmatch(r"hashing:v1:([1-9][0-9]*)", model_name)
+        if match is None:
+            raise RagError(f"invalid hashing model name: {model_name!r}")
+        return HashingEmbedder(int(match[1]))
     try:
         threads = max(1, int(os.environ.get("NEXTLAB_EMBED_THREADS", "4")))
     except ValueError as exc:
@@ -633,7 +653,9 @@ def _index_corpus(
     corpus = _load_corpus(dataset)
     _record_progress(progress_path, started=started, completed=0, total=None, model_stage="corpus_loaded")
     qdrant_version = version("qdrant-client")
-    fastembed_version, registry_hash = _model_metadata(model_name)
+    metadata = None
+    if embedder is not None or not model_name.startswith("hashing:"):
+        metadata = _resolve_model_metadata(model_name, embedder)
     fingerprint = _corpus_fingerprint(corpus.file_hashes)
 
     with _index_lock(storage):
@@ -646,6 +668,7 @@ def _index_corpus(
                 model_stage="model_loading",
             )
             embedder = _load_embedder(model_name, storage / "cache")
+        fastembed_version, registry_hash = metadata or _resolve_model_metadata(model_name, embedder)
         model_artifact_identity = _model_artifact_identity(model_name, embedder)
         _record_progress(
             progress_path,
@@ -838,6 +861,9 @@ def _validate_current_index(
     storage: Path,
     model_name: str,
     model_artifact_identity: dict[str, Any],
+    *,
+    dataset_dir: Path | str | None = None,
+    embedder: Any | None = None,
 ) -> tuple[Path, dict[str, Any], Corpus]:
     active = _current(storage)
     if active is None:
@@ -854,15 +880,16 @@ def _validate_current_index(
     if manifest.get("model_artifact_identity") != model_artifact_identity:
         raise IndexNotReadyError("active index model artifact changed; run index")
     qdrant_version = version("qdrant-client")
-    fastembed_version, registry_hash = _model_metadata(model_name)
+    fastembed_version, registry_hash = _resolve_model_metadata(model_name, embedder)
     if manifest.get("qdrant_client_version") != qdrant_version or manifest.get("fastembed_version") != fastembed_version:
         raise IndexNotReadyError("the active index uses different library versions; re-run index")
 
-    dataset = repo_root / "dataset"
+    dataset = Path(dataset_dir).resolve() if dataset_dir else repo_root / "dataset"
     identity_json = json.dumps(model_artifact_identity, sort_keys=True, separators=(",", ":"))
     key = (
         str(repo_root),
         str(storage),
+        str(dataset),
         model_name,
         generation_dir.name,
         _corpus_files_signature(dataset),
@@ -924,6 +951,11 @@ def _round_doc_len(length: int) -> int:
     return (length // step) * step
 
 
+def _validate_retrieval_mode(mode: str) -> None:
+    if mode not in RETRIEVAL_MODES:
+        raise ValueError("retrieval_mode must be 'hybrid', 'dense', or 'bm25'")
+
+
 class _FastHybridIndex:
     def __init__(self, vectors: np.ndarray, payloads: list[dict[str, Any]]) -> None:
         self.vectors = vectors
@@ -950,16 +982,22 @@ class _FastHybridIndex:
         avg_doc_len = float(text_doc_lens.mean()) if self.num_text_docs else 1.0
         self.doc_norms = _BM25_K1 * (1.0 - _BM25_B + _BM25_B * doc_lens / avg_doc_len)
 
-    def _dense_top(self, query_vector: Any, depth: int) -> np.ndarray:
+    def _dense_scores(self, query_vector: Any) -> np.ndarray:
         query = np.asarray(query_vector, dtype=np.float64)
         if np.isnan(query).any():
             raise ValueError("Query vector must not contain NaN")
         norm = np.linalg.norm(query)
         query = query / (norm if norm != 0.0 else EPSILON)
-        scores = np.dot(self.vectors, query)
-        return np.argsort(scores)[::-1][:depth]
+        return np.dot(self.vectors, query)
 
-    def _text_top(self, query: str, depth: int) -> np.ndarray:
+    def _dense_top(self, query_vector: Any, depth: int) -> np.ndarray:
+        return np.argsort(self._dense_scores(query_vector))[::-1][:depth]
+
+    def _dense_top_scored(self, query_vector: Any, depth: int) -> list[tuple[int, float]]:
+        scores = self._dense_scores(query_vector)
+        return [(int(index), float(scores[index])) for index in np.argsort(scores)[::-1][:depth]]
+
+    def _text_scores(self, query: str) -> np.ndarray:
         scores = np.zeros(self.num_docs, dtype=np.float64)
         terms = {match.lower() for match in _TOKEN_RE.findall(query)}
         for term in terms:
@@ -970,13 +1008,41 @@ class _FastHybridIndex:
             df = len(indices)
             idf = math.log((self.num_text_docs - df + 0.5) / (df + 0.5) + 1.0)
             scores[indices] += idf * tf * (_BM25_K1 + 1.0) / (tf + self.doc_norms[indices])
+        return scores
+
+    @staticmethod
+    def _rank_text_scores(scores: np.ndarray, depth: int) -> np.ndarray:
         matches = np.flatnonzero(scores)
         return matches[np.lexsort((matches, -scores[matches]))[:depth]]
 
-    def search(self, query_vector: Any, bm25_query: str, candidate_limit: int) -> list[dict[str, Any]]:
-        if not self.num_docs:
-            return []
+    def _text_top(self, query: str, depth: int) -> np.ndarray:
+        return self._rank_text_scores(self._text_scores(query), depth)
+
+    def _text_top_scored(self, query: str, depth: int) -> list[tuple[int, float]]:
+        scores = self._text_scores(query)
+        return [(int(index), float(scores[index])) for index in self._rank_text_scores(scores, depth)]
+
+    def search(
+        self, query_vector: Any, bm25_query: str, candidate_limit: int, *, mode: str = "hybrid",
+    ) -> list[dict[str, Any]]:
+        _validate_retrieval_mode(mode)
         depth = min(candidate_limit, self.num_docs)
+        if depth <= 0:
+            return []
+        if mode != "hybrid":
+            ranked = (
+                self._dense_top_scored(query_vector, self.num_docs)
+                if mode == "dense" else self._text_top_scored(bm25_query, self.num_docs)
+            )
+            hits = {}
+            for index, score in ranked:
+                payload = self.payloads[index]
+                chunk_id = payload.get("chunk_id")
+                if isinstance(chunk_id, str) and chunk_id not in hits:
+                    hits[chunk_id] = {**payload, "score": score}
+                    if len(hits) == depth:
+                        break
+            return list(hits.values())
         dense = [SimpleNamespace(payload=self.payloads[index]) for index in self._dense_top(query_vector, depth)]
         text = [SimpleNamespace(payload=self.payloads[index]) for index in self._text_top(bm25_query, depth)]
         return _weighted_rrf(dense, text, dense_weight=1.0, text_weight=1.0, rrf_k=2, depth=depth)
@@ -1141,36 +1207,87 @@ def _load_fast_index(generation_dir: Path, manifest: dict[str, Any]) -> _FastHyb
 def warm_search_index(
     repo_root: Path | str,
     *,
+    dataset_dir: Path | str | None = None,
     rag_dir: Path | str | None = None,
     model_name: str = EMBEDDING_MODEL,
     embedder: Any | None = None,
+    retrieval_mode: str = "hybrid",
 ) -> Any:
-    """Load the active search index and run one embedding query."""
+    """Load the active search index and warm the embedder for vector search."""
+    _validate_retrieval_mode(retrieval_mode)
     root = Path(repo_root).resolve()
     storage = Path(rag_dir).resolve() if rag_dir else root / ".rag"
     with _index_lock(storage):
         if embedder is None:
             embedder = _load_embedder(model_name, storage / "cache")
         identity = _model_artifact_identity(model_name, embedder)
-        generation_dir, manifest, _ = _validate_current_index(root, storage, model_name, identity)
+        generation_dir, manifest, _ = _validate_current_index(
+            root, storage, model_name, identity, dataset_dir=dataset_dir, embedder=embedder,
+        )
         _load_fast_index(generation_dir, manifest)
-        next(iter(embedder.query_embed("warmup")))
+        if retrieval_mode != "bm25":
+            next(iter(embedder.query_embed("warmup")))
     return embedder
+
+
+def _make_reranker(model_name: str, cache_dir: Path) -> Any:
+    from fastembed.rerank.cross_encoder import TextCrossEncoder
+
+    return TextCrossEncoder(model_name, cache_dir=str(cache_dir), threads=4)
 
 
 def _load_reranker(model_name: str, cache_dir: Path) -> Any:
     key = (model_name, str(cache_dir))
     if key not in _RERANKERS:
-        from fastembed.rerank.cross_encoder import TextCrossEncoder
-
-        _RERANKERS[key] = TextCrossEncoder(model_name, cache_dir=str(cache_dir), threads=4)
+        _RERANKERS[key] = _make_reranker(model_name, cache_dir)
     return _RERANKERS[key]
+
+
+def _rerank_candidates(
+    question: str, pool: list[dict[str, Any]], reranker: Any,
+) -> list[dict[str, Any]]:
+    if not pool:
+        return []
+    texts = [candidate.get(TEXT_FIELD, "") for candidate in pool]
+    if hasattr(reranker, "rerank"):
+        try:
+            scores = reranker.rerank(question, texts, batch_size=16)
+        except TypeError:
+            scores = reranker.rerank(question, texts)
+    elif callable(reranker):
+        scores = reranker(question, texts)
+    else:
+        raise RagError("the injected reranker must be callable or expose rerank()")
+    scores = list(scores)
+    if len(scores) != len(pool):
+        raise RagError("the reranker returned a different number of scores than candidates")
+    scored = [{**candidate, "rerank_score": float(score)} for candidate, score in zip(pool, scores)]
+    return sorted(scored, key=lambda candidate: candidate["rerank_score"], reverse=True)
+
+
+def _select_hits(
+    candidates: list[dict[str, Any]], limit: int, max_per_doc: int,
+) -> list[dict[str, Any]]:
+    selected: list[dict[str, Any]] = []
+    per_doc: dict[str, int] = {}
+    for candidate in candidates:
+        if len(selected) >= limit:
+            break
+        doc_id = candidate.get("doc_id")
+        if not isinstance(doc_id, str):
+            continue
+        if max_per_doc and per_doc.get(doc_id, 0) >= max_per_doc:
+            continue
+        per_doc[doc_id] = per_doc.get(doc_id, 0) + 1
+        selected.append(candidate)
+    return selected
 
 
 def search_corpus(
     question: str,
     repo_root: Path | str,
     *,
+    dataset_dir: Path | str | None = None,
     rag_dir: Path | str | None = None,
     model_name: str = EMBEDDING_MODEL,
     embedder: Any | None = None,
@@ -1181,6 +1298,8 @@ def search_corpus(
     rerank_limit: int = 50,
     max_per_doc: int = 0,
     text_query: str | None = None,
+    retrieval_mode: str = "hybrid",
+    reranker: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Search by dense vectors and BM25, fuse with weighted RRF, then optionally rerank.
 
@@ -1194,6 +1313,7 @@ def search_corpus(
         raise ValueError("limit must be between 1 and 50")
     if candidate_limit < limit:
         raise ValueError("candidate_limit must be at least limit")
+    _validate_retrieval_mode(retrieval_mode)
     bm25_query = text_query.strip() if text_query and text_query.strip() else question
     root = Path(repo_root).resolve()
     storage = Path(rag_dir).resolve() if rag_dir else root / ".rag"
@@ -1206,42 +1326,25 @@ def search_corpus(
             storage,
             model_name,
             model_artifact_identity,
+            dataset_dir=dataset_dir,
+            embedder=embedder,
         )
-        query_vector = next(iter(embedder.query_embed(question)))
+        query_vector = None if retrieval_mode == "bm25" else next(iter(embedder.query_embed(question)))
         index = _load_fast_index(generation_dir, manifest)
         if not index.num_docs:
             return []
-        candidates = index.search(query_vector, bm25_query, candidate_limit)
-        if rerank:
-            reranker_name = rerank_model or "BAAI/bge-reranker-v2-m3-int8"
-            reranker = _load_reranker(reranker_name, storage / "cache")
+        candidates = index.search(query_vector, bm25_query, candidate_limit, mode=retrieval_mode)
+        if rerank and candidates:
             pool = candidates[:rerank_limit]
-            scores = list(
-                reranker.rerank(
-                    question,
-                    [candidate.get(TEXT_FIELD, "") for candidate in pool],
-                    batch_size=16,
-                )
-            )
-            for candidate, score in zip(pool, scores):
-                candidate["rerank_score"] = float(score)
-            candidates = sorted(pool, key=lambda candidate: candidate["rerank_score"], reverse=True)
-
-        selected: list[dict[str, Any]] = []
-        per_doc: dict[str, int] = {}
-        for candidate in candidates:
-            if len(selected) >= limit:
-                break
-            doc_id = candidate.get("doc_id")
-            if not isinstance(doc_id, str):
-                continue
-            if max_per_doc and per_doc.get(doc_id, 0) >= max_per_doc:
-                continue
-            per_doc[doc_id] = per_doc.get(doc_id, 0) + 1
-            selected.append(candidate)
+            if not pool:
+                return []
+            if reranker is None:
+                reranker_name = rerank_model or "BAAI/bge-reranker-v2-m3-int8"
+                reranker = _load_reranker(reranker_name, storage / "cache")
+            candidates = _rerank_candidates(question, pool, reranker)
 
         hits: list[dict[str, Any]] = []
-        for payload in selected:
+        for payload in _select_hits(candidates, limit, max_per_doc):
             chunk_id = payload.get("chunk_id")
             doc_id = payload.get("doc_id")
             if not isinstance(chunk_id, str) or not isinstance(doc_id, str):
