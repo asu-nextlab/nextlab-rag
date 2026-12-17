@@ -280,3 +280,50 @@ def test_sse_stream_error_does_not_leak_raw_server_message() -> None:
     with pytest.raises(RagError) as exc_info:
         list(_iter_sse_contents(stream, deadline=time.monotonic() + 5.0))
     assert "RAW_SECRET_PAYLOAD" not in str(exc_info.value)
+
+
+def test_ask_with_non_string_backend_model_is_json_serializable(tmp_path: Path) -> None:
+    backend = SimpleNamespace(name="hf-full", model=object(), generate=lambda *args, **kwargs: _ANSWER)
+    result = answering.ask(
+        _QUESTION, tmp_path,
+        retrieved_hits=[{"doc_id": "indigo", "chunk_id": "indigo", "passage_text": "Indigo River opened in Tempe in 2022."}],
+        backend=backend,
+    )
+    assert result["model"] == "hf-full"
+    serialized = json.loads(json.dumps(result))
+    assert serialized["model"] == "hf-full"
+
+
+def test_cli_explicit_backend_ignores_conflicting_env_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    openai_cfg = tmp_path / "openai.toml"
+    openai_cfg.write_text('base_url = "https://old.invalid/v1"\napi_key = "OLD_KEY"\n', encoding="utf-8")
+    monkeypatch.setenv("NEXTLAB_MODEL_PATH", str(tmp_path / "env-weights"))
+    monkeypatch.delenv("NEXTLAB_RAG_BASE_URL", raising=False)
+    monkeypatch.delenv("NEXTLAB_RAG_API_KEY", raising=False)
+
+    assert main(["info", "--config", str(openai_cfg), "--repo-root", str(tmp_path), "--backend", "openai", "--json"]) == 0
+    out_openai = json.loads(capsys.readouterr().out)
+    assert out_openai["config"]["base_url"] == "https://old.invalid/v1"
+    assert out_openai["config"]["api_key"] == "[REDACTED]"
+    assert out_openai["config"]["model_path"] is None
+
+    monkeypatch.setenv("NEXTLAB_RAG_BASE_URL", "https://new.invalid/v1")
+    assert main(["info", "--config", str(openai_cfg), "--repo-root", str(tmp_path), "--backend", "openai", "--json"]) == 0
+    out_cross = json.loads(capsys.readouterr().out)
+    assert out_cross["config"]["base_url"] == "https://new.invalid/v1"
+    assert out_cross["config"]["api_key"] is None
+    assert out_cross["config"]["model_path"] is None
+
+    hf_cfg = tmp_path / "hf.toml"
+    hf_cfg.write_text(f'model_path = "{tmp_path / "file-weights"}"\n', encoding="utf-8")
+    monkeypatch.delenv("NEXTLAB_MODEL_PATH", raising=False)
+    monkeypatch.setenv("NEXTLAB_RAG_BASE_URL", "https://new.invalid/v1")
+    monkeypatch.setenv("NEXTLAB_RAG_API_KEY", "ENV_KEY")
+
+    assert main(["info", "--config", str(hf_cfg), "--repo-root", str(tmp_path), "--backend", "hf", "--json"]) == 0
+    out_hf = json.loads(capsys.readouterr().out)
+    assert out_hf["config"]["model_path"] == str(tmp_path / "file-weights")
+    assert out_hf["config"]["base_url"] is None
+    assert out_hf["config"]["api_key"] is None

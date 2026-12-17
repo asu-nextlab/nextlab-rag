@@ -23,8 +23,8 @@ nextlab train run --config configs/train.toml
 # 2. Run retrieval comparison (see configs/eval.toml).
 nextlab eval retrieval --config configs/eval.toml
 
-# 3. For answer comparisons, copy configs/eval.toml, add at least one
-#    [[answer_arms]] table, and set baseline_arm to match an arm name.
+# 3. Copy configs/eval.toml, uncomment the example answer arm, and set
+#    baseline_arm to the name of an answer arm.
 nextlab eval answers --config path/to/eval-answers.toml
 ```
 
@@ -32,11 +32,11 @@ The generation step wrote `generation/predictions/<variant>__<split>__<arm>.json
 
 ## Local reproduction
 
-The prediction records include the exact prompt messages, sources, raw output, final answer, status, token count, and elapsed time. `score_arms.py` can rescore them without a model:
+The prediction records include the exact prompt messages, sources, raw output, final answer, status, token count, and elapsed time. Rescoring requires the archived predictions and matching question files, which are absent from a fresh checkout. When those files are present locally, `score_arms.py` can rescore them without a model:
 
 ```bash
 python3 eval/experiment-2026-12-02/score_arms.py \
-  --predictions-dir eval/experiment-2026-12-02/predictions \
+  --predictions-dir eval/experiment-2026-12-02/results/predictions \
   --out-dir eval/experiment-2026-12-02/scores
 ```
 

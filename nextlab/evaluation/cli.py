@@ -116,14 +116,9 @@ def _resolve_config(args: argparse.Namespace) -> EvalConfig:
         if args.command == "answers":
             env_layer = dict(answer_env)
             arm_backend = row_layer.get("backend", "openai")
-            if arm_backend == "hf":
-                env_layer.pop("base_url", None)
-                env_layer.pop("api_key", None)
-                if row_layer.get("model_path") is not None:
-                    env_layer.pop("model_path", None)
-            elif arm_backend == "openai":
+            if arm_backend == "hf" and row_layer.get("model_path") is not None:
                 env_layer.pop("model_path", None)
-            resolve_backend_layers((row_layer, env_layer))
+            resolve_backend_layers((row_layer, env_layer), backend=str(arm_backend))
             resolved_answer_arms.append(
                 merge_config(AnswerArmConfig, file_data=row_layer, env_overrides=env_layer)
             )

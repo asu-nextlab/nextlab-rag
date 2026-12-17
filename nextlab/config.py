@@ -151,12 +151,29 @@ def url_origin(url: str | None) -> tuple[str, str, int | None] | None:
     return parsed.scheme.lower(), parsed.hostname.lower(), port
 
 
-def resolve_backend_layers(layers: Sequence[dict[str, Any]]) -> None:
+def resolve_backend_layers(layers: Sequence[dict[str, Any]], *, backend: str | None = None) -> None:
     """Resolve mutually exclusive base_url vs model_path across precedence layers.
 
-    Also prevents a higher-priority base_url targeting a different origin from
+    When an effective backend ("openai" or "hf") is given or set in the layers,
+    discards overrides for the other backend before applying precedence. Also
+    prevents a higher-priority base_url targeting a different origin from
     inheriting an api_key paired with a lower-priority base_url.
     """
+    effective = backend
+    if effective is None:
+        for layer in reversed(layers):
+            candidate = layer.get("backend")
+            if candidate is not None:
+                effective = str(candidate)
+                break
+    if effective == "openai":
+        for layer in layers:
+            layer.pop("model_path", None)
+    elif effective == "hf":
+        for layer in layers:
+            layer.pop("base_url", None)
+            layer.pop("api_key", None)
+        return
     for index in range(len(layers) - 1, -1, -1):
         layer = layers[index]
         if layer.get("base_url") is not None:

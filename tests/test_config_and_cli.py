@@ -406,3 +406,30 @@ def test_resolve_backend_layers_isolates_cross_origin_api_key():
     cli_same = {"base_url": "https://same.invalid/v1"}
     resolve_backend_layers(({}, env_same, cli_same))
     assert env_same["api_key"] == "SAME_SECRET"
+
+    # Explicit backend selects the matching settings even when another layer names the opposite backend.
+    openai_file = {"base_url": "https://old.invalid/v1", "api_key": "OLD_SECRET"}
+    openai_env = {"model_path": "/env/weights"}
+    resolve_backend_layers((openai_file, openai_env, {"backend": "openai"}))
+    assert openai_file["base_url"] == "https://old.invalid/v1"
+    assert openai_file["api_key"] == "OLD_SECRET"
+    assert "model_path" not in openai_env
+
+    hf_file = {"model_path": "/file/weights"}
+    hf_env = {"base_url": "https://env.invalid/v1", "api_key": "ENV_SECRET"}
+    resolve_backend_layers((hf_file, hf_env, {"backend": "hf"}))
+    assert hf_file["model_path"] == "/file/weights"
+    assert "base_url" not in hf_env
+    assert "api_key" not in hf_env
+
+
+def test_eval_example_config_accepts_uncommented_answer_arm():
+    import tomllib
+
+    raw = (Path(__file__).resolve().parents[1] / "configs" / "eval.toml").read_text(encoding="utf-8")
+    uncommented = "\n".join(
+        line[2:] if line.startswith("# ") and ("answer_arms" in line or line.startswith("# name =") or line.startswith("# base_url =")) else line
+        for line in raw.splitlines()
+    )
+    parsed = tomllib.loads(uncommented)
+    assert parsed["answer_arms"] == [{"name": "hybrid", "base_url": "http://127.0.0.1:8081/v1"}]

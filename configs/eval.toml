@@ -6,8 +6,10 @@ output_dir = "eval/nextlab-example"
 baseline_arm = "hybrid"
 bootstrap_reps = 2000
 seed = 0
-# Add answer arms here to generate predictions for answer comparisons.
-answer_arms = []
+# Uncomment these lines to evaluate a running local llama-server.
+# [[answer_arms]]
+# name = "hybrid"
+# base_url = "http://127.0.0.1:8081/v1"
 
 [[retrieval_arms]]
 name = "hybrid"

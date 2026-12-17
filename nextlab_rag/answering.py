@@ -356,11 +356,12 @@ def _qwen_prompt(
         citation_instruction = "one to three labels"
         system = system.replace("one label", citation_instruction)
         system = system.replace("Preserve corrections", "Cite each supporting note. Preserve corrections")
+    notes = "\n\n".join(note_blocks)
     messages = [{"role": "system", "content": system}]
     messages.append(
         {
             "role": "user",
-            "content": f"Notes:\n\n{'\n\n'.join(note_blocks)}\n\nQuestion: {question}\nAnswer in one sentence with {citation_instruction}, or write NOT FOUND.",
+            "content": f"Notes:\n\n{notes}\n\nQuestion: {question}\nAnswer in one sentence with {citation_instruction}, or write NOT FOUND.",
         }
     )
     return messages
@@ -592,7 +593,12 @@ def ask(
         sampling = {"temperature": 0.0, "top_p": 1.0, "max_tokens": 160}
     if backend is not None:
         generated = backend.generate(messages, **sampling)
-        model_label = getattr(backend, "model", None) or getattr(backend, "name", "custom")
+        backend_model = getattr(backend, "model", None)
+        model_label = (
+            backend_model
+            if isinstance(backend_model, str) and backend_model.strip()
+            else (getattr(backend, "name", None) or "custom")
+        )
     else:
         generated = chat_completion(
             messages, base_url=base_url, model=chat_model, api_key=api_key, timeout=timeout,

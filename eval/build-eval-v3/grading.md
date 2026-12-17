@@ -4,7 +4,7 @@ This run scores the 70 `dev` rows in `eval/questions.v3.jsonl`. It does not use 
 
 ## Correctness
 
-`eval/grade_answers.py` is the grader. Each answerable question carries one or more `required_facts` groups. A group passes when at least one `any_of` alias appears on a token boundary in the normalized answer and is not inside a short negation window. Every group must pass. There is no partial credit.
+`eval/grade_answers.py` is the grader. Each answerable question carries one or more `required_facts` groups. A group passes when at least one `any_of` alias appears on a token boundary in the normalized answer and is not inside a short negation window. A group fails if the answer contains any alias in `forbidden_any_of`. Every group must pass. There is no partial credit.
 
 The normalization lowercases, removes citation labels, expands small number words, and treats hyphens, dashes, commas in numbers, `%`, `$`, and `&` consistently. A bare correct number still passes. An answer made only of five or more number tokens fails as a numeric salad.
 
